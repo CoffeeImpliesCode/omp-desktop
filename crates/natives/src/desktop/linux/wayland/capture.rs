@@ -16,7 +16,7 @@ use image::RgbaImage;
 
 use super::{
 	pipewire::{self, PipeWire, PixelFormat, Plane, SpaHook, SpaPod, StreamEvents, VideoFormat},
-	portal::{read_token, store_token},
+	portal::{read_token, store_token, until_deadline},
 };
 use crate::desktop::{
 	control,
@@ -26,7 +26,15 @@ use crate::desktop::{
 
 const SCREENCAST_TOKEN: &str = "screencast-token";
 const CAPTURE_TIMEOUT: Duration = Duration::from_secs(5);
+/// Bounds each `ScreenCast` portal step that does not wait on the user.
 const PORTAL_TIMEOUT: Duration = Duration::from_secs(30);
+/// The `Timeout` a `ScreenCast` step waiting on the share picker ends with.
+/// The step may also have been waiting on the portal itself, so it does not
+/// claim a picker was shown.
+const PICKER_UNANSWERED: &str = "the screen-share portal did not answer before the call's \
+                                 deadline, so nothing was captured; if it showed a screen-share \
+                                 picker, which can open behind other windows, ask the user to \
+                                 answer it, then retry";
 
 struct MonitorStream {
 	node:     u32,
@@ -49,13 +57,29 @@ impl ScreenCastSession<'_> {
 	}
 }
 
-async fn portal_request<T>(
-	request: impl std::future::Future<Output = Result<T, String>>,
-) -> CoreResult<T> {
+async fn portal_request<T>(request: impl Future<Output = Result<T, String>>) -> CoreResult<T> {
 	control::cancellable(tokio::time::timeout(PORTAL_TIMEOUT, request))
 		.await?
 		.map_err(|_| DesktopError::capture_failed("Wayland ScreenCast portal timed out"))?
 		.map_err(DesktopError::capture_failed)
+}
+
+/// Runs a `ScreenCast` step that can wait on the share picker, until the
+/// call's deadline as the `RemoteDesktop` dialog does, rather than failing
+/// each call after `PORTAL_TIMEOUT` while the picker stays open. GNOME and
+/// KDE open the picker in `Start`; xdg-desktop-portal-hyprland opens it in
+/// `SelectSources` and serves one request at a time, so while its picker is
+/// open a later `CreateSession` waits for it too. The step is boxed so the
+/// futures awaiting it stay small.
+fn picker_request<'a, T: 'a>(
+	request: impl Future<Output = Result<T, String>> + 'a,
+) -> impl Future<Output = CoreResult<T>> + 'a {
+	let request = Box::pin(request);
+	async move {
+		control::cancellable(until_deadline(request, PICKER_UNANSWERED))
+			.await??
+			.map_err(DesktopError::capture_failed)
+	}
 }
 
 async fn open_screencast<'a>() -> CoreResult<ScreenCastSession<'a>> {
@@ -65,32 +89,38 @@ async fn open_screencast<'a>() -> CoreResult<ScreenCastSession<'a>> {
 			.map_err(|err| format!("ScreenCast portal: {err}"))
 	})
 	.await?;
-	let session = portal_request(async {
+	let session = picker_request(async {
 		portal
 			.create_session()
 			.await
 			.map_err(|err| format!("ScreenCast CreateSession: {err}"))
 	})
 	.await?;
-	let opened = portal_request(async {
+	let opened = async {
 		let restore_token = read_token(SCREENCAST_TOKEN);
-		portal
-			.select_sources(
-				&session,
-				CursorMode::Embedded,
-				SourceType::Monitor.into(),
-				true,
-				restore_token.as_deref(),
-				PersistMode::ExplicitlyRevoked,
-			)
-			.await
-			.map_err(|err| format!("ScreenCast SelectSources: {err}"))?;
-		let response = portal
-			.start(&session, None)
-			.await
-			.map_err(|err| format!("ScreenCast Start: {err}"))?
-			.response()
-			.map_err(|err| format!("ScreenCast permission: {err}"))?;
+		picker_request(async {
+			portal
+				.select_sources(
+					&session,
+					CursorMode::Embedded,
+					SourceType::Monitor.into(),
+					true,
+					restore_token.as_deref(),
+					PersistMode::ExplicitlyRevoked,
+				)
+				.await
+				.map_err(|err| format!("ScreenCast SelectSources: {err}"))
+		})
+		.await?;
+		let response = picker_request(async {
+			portal
+				.start(&session, None)
+				.await
+				.map_err(|err| format!("ScreenCast Start: {err}"))
+		})
+		.await?
+		.response()
+		.map_err(|err| DesktopError::capture_failed(format!("ScreenCast permission: {err}")))?;
 		store_token(SCREENCAST_TOKEN, response.restore_token());
 		let streams = response
 			.streams()
@@ -102,14 +132,17 @@ async fn open_screencast<'a>() -> CoreResult<ScreenCastSession<'a>> {
 			})
 			.collect::<Vec<_>>();
 		if streams.is_empty() {
-			return Err("ScreenCast returned no monitor stream".to_string());
+			return Err(DesktopError::capture_failed("ScreenCast returned no monitor stream"));
 		}
-		let remote = portal
-			.open_pipe_wire_remote(&session)
-			.await
-			.map_err(|err| format!("ScreenCast OpenPipeWireRemote: {err}"))?;
+		let remote = portal_request(async {
+			portal
+				.open_pipe_wire_remote(&session)
+				.await
+				.map_err(|err| format!("ScreenCast OpenPipeWireRemote: {err}"))
+		})
+		.await?;
 		Ok((streams, remote))
-	})
+	}
 	.await;
 	match opened {
 		Ok((streams, remote)) => Ok(ScreenCastSession { _portal: portal, session, streams, remote }),
@@ -691,6 +724,8 @@ pub(super) fn geometry(pw: pipewire::Loaded) -> CoreResult<Vec<super::PortalGeom
 
 #[cfg(test)]
 mod tests {
+	use futures::FutureExt;
+
 	use super::*;
 
 	fn negotiated(format: PixelFormat, width: u32, height: u32) -> VideoFormat {
@@ -919,6 +954,37 @@ mod tests {
 		);
 		let missing_size = MonitorStream { node: 46, position: Some((1920, 0)), size: None };
 		assert!(placeable_monitors(&[monitor(44, Some((0, 0))), missing_size]).is_err());
+	}
+
+	/// A `ScreenCast` step that can show the picker waits until the call's
+	/// deadline and then names the picker, and passes a portal error through
+	/// as it is.
+	#[test]
+	fn a_picker_step_waits_until_the_deadline_and_passes_portal_errors_through() {
+		let runtime = tokio::runtime::Builder::new_current_thread()
+			.enable_time()
+			.build()
+			.unwrap();
+		// The run leaves only the session-close budget, so the step gives up on
+		// its first poll; one bounded by `PORTAL_TIMEOUT` would still be pending.
+		let ending = control::CancellationSource::default();
+		ending.set_deadline(Some(std::time::Instant::now() + crate::desktop::CLOSE_TIMEOUT));
+		let (unanswered, failed) = control::with_token_for_test(&ending.token(), || {
+			runtime.block_on(async {
+				(
+					picker_request(std::future::pending::<Result<(), String>>()).now_or_never(),
+					picker_request(async { Err::<(), _>("x".to_owned()) }).now_or_never(),
+				)
+			})
+		});
+		let error = unanswered.expect("the wait must end at once").unwrap_err();
+		assert_eq!(error.code.as_str(), "Timeout");
+		assert_eq!(error.message, PICKER_UNANSWERED);
+		let error = failed
+			.expect("a portal error ends the step at once")
+			.unwrap_err();
+		assert_eq!(error.code.as_str(), "CaptureFailed");
+		assert_eq!(error.message, "x");
 	}
 
 	#[test]

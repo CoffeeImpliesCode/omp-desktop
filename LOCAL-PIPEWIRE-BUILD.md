@@ -8,16 +8,14 @@ so an X11 root-window capture cannot replace native Wayland capture.
 
 The build below embeds both native addon variants. The fork keeps every
 authorized monitor stream and exact niri window capture, and integrates upstream
-v19.0.1 (`f40f3358`). Native Rust sources now live in `crates/natives`.
+v19.1.1 (`31ffee51`).
 
 ## Why a hand-dropped addon is not enough
 
-`packages/natives/native/loader-state.js` compares a cached addon with the
-embedded descriptor by file size only, and `maybeExtractEmbeddedAddon`
-re-extracts the embedded archive over `~/.omp/natives/<version>/` whenever the
-size differs. A patched addon copied into that cache is therefore reverted on
-the next launch, so fork changes must be embedded in the executable. The
-`embeddedAddon = null` in the source tree is the state left by `--reset`.
+The standalone executable embeds compressed native addons. The loader
+extracts each variant under `~/.omp/natives/<version>/embedded-<hash>/`;
+the content hash identifies the build, and extraction publishes the file
+atomically. Build and embed the fork addons rather than patching the cache.
 
 ## Prerequisites
 
@@ -147,11 +145,9 @@ default five-second budget.
 
 ## Known limits
 
-- Any `omp update` that changes the version drops a new
-  `~/.omp/natives/<newversion>/` directory and stages from `node_modules`, so
-  the addon has to be rebuilt and re-embedded for that version. An older running
-  `omp` of the same version can also replace the shared native cache, so restart
-  running sessions after installing.
+- The upstream `omp update` installs an upstream binary without the fork's
+  native changes. Rebuild and install the fork instead. Restart running
+  sessions so they use the new binary and addons.
 - Desktop capture needs a working `org.freedesktop.portal.ScreenCast`, and exact
   niri window capture needs niri's `org.gnome.Mutter.ScreenCast` service on the
   same compositor as its IPC socket. Missing or mismatched services fail closed.

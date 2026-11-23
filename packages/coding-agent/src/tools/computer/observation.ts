@@ -482,7 +482,7 @@ export class ObservationLedger {
 			return;
 		}
 		const record = this.#record(window.id);
-		const pid = window.pid ?? record.pid;
+		const pid = window.pid ?? cell.rosterBefore?.find(candidate => candidate.id === window.id)?.pid ?? record.pid;
 		if (pid !== undefined) {
 			record.pid = pid;
 			cell.pids.add(pid);

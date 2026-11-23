@@ -6,7 +6,7 @@ import { initTheme, setTheme } from "@oh-my-pi/pi-tui/theme";
 import { Text, type TUI } from "@oh-my-pi/pi-tui";
 import { ImageBudget } from "@oh-my-pi/pi-tui/components/image";
 import { ImageProtocol, TERMINAL } from "@oh-my-pi/pi-tui/terminal-capabilities";
-import { convertImageToPngShared } from "@oh-my-pi/pi-tui/chat/image-loading";
+import { convertImageToPngShared } from "@oh-my-pi/pi-tui/png-conversion";
 import { getNativeBlob } from "@oh-my-pi/pi-tui/native/blobs";
 import type { DescribeContext, NativeNode } from "@oh-my-pi/pi-tui/native/node";
 

@@ -81,8 +81,11 @@ import {
 	type ComputerWorkerInbound,
 	type ComputerWorkerTransport,
 	type ControlVerdict,
+	COVERED_CAPTURE_NOTICE,
+	COVERED_TREE_NOTICE,
 	ESCAPE_AFTER_CALL_MESSAGE,
 	ESCAPE_STOPPED_MESSAGE,
+	modelChoosesTakeover,
 	type RunErrorPayload,
 	screenLockedCaptureNotice,
 	screenStateNotice,
@@ -94,6 +97,11 @@ import {
 type InputCall = Promise<DesktopFocusReturn | null | void>;
 /** A native typing call; resolves to whether its text was confirmed and its takeover focus report. */
 type TypeCall = Promise<DesktopTypeResult | null | void>;
+
+interface AxTree {
+	text: string;
+	covered?: boolean;
+}
 
 /** Native desktop operations consumed by the script runtime. */
 export interface NativeDesktopSession {
@@ -143,7 +151,7 @@ export interface NativeDesktopSession {
 	control(action: DesktopControlAction): Promise<void>;
 	listWorkspaces(): Promise<DesktopWorkspace[]>;
 	windowState(windowId: string): Promise<DesktopWindowState>;
-	axSnapshot(target: string, opts?: AxSnapshotOptions | null): Promise<{ text: string }>;
+	axSnapshot(target: string, opts?: AxSnapshotOptions | null): Promise<AxTree>;
 	axQuery(target: string, query: AxQuery): Promise<AxNode[]>;
 	axElementAt(target: string, x: number, y: number): Promise<AxNode | null | undefined>;
 	axFocused(): Promise<AxNode | null | undefined>;
@@ -181,7 +189,7 @@ type InputOptions = { takeover?: boolean };
 type ScreenshotOptions = { silent?: boolean };
 type ScreenshotResult = Pick<
 	ComputerScreenshot,
-	"path" | "width" | "height" | "coordinateWidth" | "coordinateHeight" | "region" | "screenLocked"
+	"path" | "width" | "height" | "coordinateWidth" | "coordinateHeight" | "region" | "screenLocked" | "covered"
 >;
 type MenuOptions = { menu?: string[] };
 type ClickOptions = InputOptions & MenuOptions & { button?: string; count?: number; modifiers?: string[] };
@@ -575,9 +583,17 @@ async function sendControl(
 	await nativeCall(context.signal, () => session.control(action));
 }
 
-/** Native options for the tool's own takeover rerun of a refused background call. */
+/**
+ * Native options for a takeover the tool decides: its rerun of a refused background call, or, under
+ * `computer.takeover` `foreground` or `always`, the call itself.
+ */
 type Fallback = { takeover: true; returnFocus: true };
 const FALLBACK: Fallback = { takeover: true, returnFocus: true };
+/**
+ * What an input call goes to, for the `foreground` and `always` takeover decision: a window (`id`, its owner's
+ * `pid`), an AX element, or the user's own screen (a desktop or display target, whose input is real anyway).
+ */
+type InputTarget = { window: string; pid?: number } | "element" | "screen";
 const BACKGROUND_UNAVAILABLE = "BackgroundUnavailable: ";
 /** A refusal's closing "nothing was sent", true of the refused background attempt only. */
 const UNSENT_CLAUSE = /(?:;|,? so) (?:nothing|no input) was sent$/;
@@ -604,7 +620,7 @@ function nativeActionKey(action: string): string {
 }
 
 /**
- * Under `computer.backgroundFallback: "refuse"` the user's setting beats the
+ * Under `computer.takeover: "refuse"` the user's setting beats the
  * model: a call that would bring an application forward or drive the user's
  * own pointer or keyboard is refused before anything is sent. `effect` says
  * what the call would do; `route` names the background way to the same end.
@@ -616,10 +632,10 @@ function refuseForeground(
 	route: string,
 	target?: string,
 ): void {
-	if (context.snapshot.backgroundFallback !== "refuse") return;
+	if (context.snapshot.takeover !== "refuse") return;
 	const to = target === undefined ? "" : ` to ${target}`;
 	throw new ToolError(
-		`${BACKGROUND_UNAVAILABLE}${call} would ${effect}, and the user's computer.backgroundFallback setting is "refuse", which keeps the agent in the background; nothing was sent${to}. ${route}`,
+		`${BACKGROUND_UNAVAILABLE}${call} would ${effect}, and the user's computer.takeover setting is "refuse", which keeps the agent in the background; nothing was sent${to}. ${route}`,
 	);
 }
 
@@ -676,7 +692,9 @@ const MENU_CONTROL_ROUTE =
  * move's hover ended when native warped the pointer back, before the call
  * returned; a takeover click on the hidden control reached it every time.
  * Under `refuse` both takeover routes are refused, so that ending names
- * neither.
+ * neither; under `foreground` the model has no `takeover` option, and a click
+ * takes over only once the window is in front, so it names that. Under
+ * `always` the move itself takes over and prints no note.
  */
 const backgroundMoveNoted = new WeakSet<NativeDesktopSession>();
 
@@ -693,7 +711,7 @@ function refuseMenu(
 	route: string,
 	target: string,
 ): void {
-	if (context.snapshot.backgroundFallback !== "refuse" || session.capabilities.backend !== "quartz") return;
+	if (context.snapshot.takeover !== "refuse" || session.capabilities.backend !== "quartz") return;
 	refuseForeground(context, call, `open ${menu}, which takes the user's keyboard while it is open`, route, target);
 }
 
@@ -755,7 +773,7 @@ function refuseMenuPress(
 	context: ComputerRunContext,
 	native: { refuseMenu?: boolean },
 ): void {
-	if (context.snapshot.backgroundFallback === "refuse" && session.capabilities.backend === "quartz") {
+	if (context.snapshot.takeover === "refuse" && session.capabilities.backend === "quartz") {
 		native.refuseMenu = true;
 	}
 }
@@ -824,7 +842,7 @@ async function sendType(
 	context: ComputerRunContext,
 	takeover: boolean | undefined,
 	send: (fallback?: Fallback) => TypeCall,
-	target?: number,
+	target: InputTarget,
 ): Promise<void> {
 	let unconfirmed: string | undefined;
 	await sendInput(
@@ -848,8 +866,32 @@ async function sendType(
 }
 
 /**
- * Sends one window input call. A model-supplied `takeover: true` is refused
- * under `computer.backgroundFallback: "refuse"`. When the background route
+ * Whether the user's opt-in `computer.takeover` mode takes a call over from the start: `always` every window and
+ * element call, `foreground` a window that holds input focus (the user is at it, so their focus moves nowhere),
+ * read just before the call. The default `fallback` and `refuse` never do. Desktop and display input is the user's
+ * real input whatever the mode.
+ */
+async function takesOver(
+	session: NativeDesktopSession,
+	context: ComputerRunContext,
+	target: InputTarget,
+): Promise<boolean> {
+	const mode = context.snapshot.takeover;
+	if (target === "screen" || modelChoosesTakeover(mode) || !session.capabilities.takeover) return false;
+	if (mode === "always") return true;
+	if (target === "element") return false;
+	const { window } = target;
+	const windows = await nativeCall(context.signal, () => session.listWindows());
+	return windows.some(entry => entry.id === window && entry.focused);
+}
+
+/**
+ * Sends one window input call. Under `computer.takeover` `foreground` and
+ * `always` omp decides takeover, so a model-supplied `takeover` is refused
+ * and the mode may take the call over from the start ([`takesOver`]); under
+ * the default `fallback` and `refuse` the model may pass it, and a
+ * model-supplied `takeover: true` is refused
+ * under `computer.takeover: "refuse"`. When the background route
  * throws `BackgroundUnavailable`, which native raises only before any of the
  * call's input was sent (a user who came to the target gets `UserIntervened`,
  * which is never rerun), and the call did not set `takeover`, the setting
@@ -864,9 +906,19 @@ async function sendInput(
 	method: string,
 	takeover: boolean | undefined,
 	send: (fallback?: Fallback) => InputCall,
-	target?: number,
+	target: InputTarget,
 	confirmed: () => boolean = () => true,
 ): Promise<void> {
+	const mode = context.snapshot.takeover;
+	if (takeover !== undefined && !modelChoosesTakeover(mode)) {
+		throw new ToolError(
+			`${method} with takeover: ${takeover}: the user's computer.takeover setting is "${mode}", under which omp decides when input takes over; nothing was sent. Call it without takeover.`,
+		);
+	}
+	if (takeover === undefined && (await takesOver(session, context, target))) {
+		await nativeCall(context.signal, () => send(FALLBACK));
+		return;
+	}
 	if (takeover === true) {
 		refuseForeground(
 			context,
@@ -880,7 +932,7 @@ async function sendInput(
 		return;
 	} catch (error) {
 		if (!(error instanceof ToolError) || !error.message.startsWith(BACKGROUND_UNAVAILABLE)) throw error;
-		const refuse = context.snapshot.backgroundFallback === "refuse";
+		const refuse = context.snapshot.takeover === "refuse";
 		// Native refuses a menu control's press only for the setting, so it says so
 		// even when the call set `takeover: false`.
 		const control = refuse ? MENU_CONTROL_REFUSAL.exec(error.message) : null;
@@ -896,7 +948,7 @@ async function sendInput(
 		const why = reason.replace(UNSENT_CLAUSE, "");
 		if (refuse) {
 			throw new ToolError(
-				`${error.message}; the user's computer.backgroundFallback setting is "refuse", which keeps the agent in the background, so no takeover happened`,
+				`${error.message}; the user's computer.takeover setting is "refuse", which keeps the agent in the background, so no takeover happened`,
 			);
 		}
 		if (!session.capabilities.takeover) {
@@ -915,7 +967,12 @@ async function sendInput(
 				`${code === undefined ? "" : `${code}: `}${method} fell back to takeover because ${why}, and the takeover failed: ${failed}`,
 			);
 		}
-		const focus = await focusReport(session, context.signal, report, target);
+		const focus = await focusReport(
+			session,
+			context.signal,
+			report,
+			typeof target === "object" ? target.pid : undefined,
+		);
 		context.output.push({
 			type: "text",
 			text: `${method} ran in takeover because ${why}; the input was ${confirmed() ? "delivered" : "sent"}, and ${focus}`,
@@ -945,6 +1002,12 @@ async function captureScreenshot(
 	return await emitScreenshot(context, frame, options);
 }
 
+/** A tree read's text, closed by the covered note when its window appeared fully covered around the read. */
+function treeText(snapshot: AxTree): string {
+	if (!snapshot.covered) return snapshot.text;
+	return snapshot.text ? `${snapshot.text}\n${COVERED_TREE_NOTICE}` : COVERED_TREE_NOTICE;
+}
+
 async function emitScreenshot(
 	context: ComputerRunContext,
 	frame: DesktopCapture,
@@ -962,6 +1025,7 @@ async function emitScreenshot(
 		...(frame.region ? { region: frame.region } : {}),
 	};
 	if (frame.screenLocked) result.screenLocked = true;
+	if (frame.covered) result.covered = true;
 	const scaled = frame.width !== frame.sourceWidth || frame.height !== frame.sourceHeight;
 	context.screenshots.push({
 		...result,
@@ -975,10 +1039,11 @@ async function emitScreenshot(
 		const captured = frame.region
 			? `zoom ${frame.target} ${dimensions}; region=${JSON.stringify(frame.region)}; ${coordinates}; use the base full screenshot coordinates for input, not zoom pixels → ${destination}`
 			: `screenshot ${frame.target} ${dimensions}; ${coordinates} → ${destination}`;
-		context.output.push({
-			type: "text",
-			text: frame.screenLocked ? `${captured}\n${screenLockedCaptureNotice()}` : captured,
-		});
+		const notes = [
+			...(frame.screenLocked ? [screenLockedCaptureNotice()] : []),
+			...(frame.covered ? [COVERED_CAPTURE_NOTICE] : []),
+		];
+		context.output.push({ type: "text", text: [captured, ...notes].join("\n") });
 		context.output.push({
 			type: "image",
 			data: Buffer.from(frame.data.buffer, frame.data.byteOffset, frame.data.byteLength).toString("base64"),
@@ -1148,8 +1213,13 @@ class El {
 		const keys = chordKeys(chord);
 		const native = pointerOptions(options);
 		await this.#input("press", `press ${this.ref} ${keys.join("+")}`, () =>
-			sendInput(this.#session, context, "press", native.takeover, fallback =>
-				this.#session.axKeyChord(this.ref, keys, { ...native, ...fallback }),
+			sendInput(
+				this.#session,
+				context,
+				"press",
+				native.takeover,
+				fallback => this.#session.axKeyChord(this.ref, keys, { ...native, ...fallback }),
+				"element",
 			),
 		);
 	}
@@ -1161,8 +1231,12 @@ class El {
 		validateString(text, "type(text)");
 		const native = pointerOptions(options);
 		await this.#input("type", `type ${this.ref}`, () =>
-			sendType(this.#session, context, native.takeover, fallback =>
-				this.#session.axType(this.ref, text, { ...native, ...fallback }),
+			sendType(
+				this.#session,
+				context,
+				native.takeover,
+				fallback => this.#session.axType(this.ref, text, { ...native, ...fallback }),
+				"element",
 			),
 		);
 	}
@@ -1175,8 +1249,13 @@ class El {
 		refusePointerMenu(this.#session, context, "click", native, `element ${this.ref}`, this.nativeRole);
 		refuseMenuPress(this.#session, context, native);
 		await this.#input("click", `click ${this.ref}`, () =>
-			sendInput(this.#session, context, "click", native.takeover, fallback =>
-				this.#session.axClick(this.ref, { ...native, ...fallback }),
+			sendInput(
+				this.#session,
+				context,
+				"click",
+				native.takeover,
+				fallback => this.#session.axClick(this.ref, { ...native, ...fallback }),
+				"element",
 			),
 		);
 	}
@@ -1189,8 +1268,13 @@ class El {
 		refusePointerMenu(this.#session, context, "doubleClick", native, `element ${this.ref}`, this.nativeRole);
 		refuseMenuPress(this.#session, context, native);
 		await this.#input("doubleClick", `doubleClick ${this.ref}`, () =>
-			sendInput(this.#session, context, "doubleClick", native.takeover, fallback =>
-				this.#session.axClick(this.ref, { ...native, ...fallback }),
+			sendInput(
+				this.#session,
+				context,
+				"doubleClick",
+				native.takeover,
+				fallback => this.#session.axClick(this.ref, { ...native, ...fallback }),
+				"element",
 			),
 		);
 	}
@@ -1359,8 +1443,101 @@ class ElRef implements PromiseLike<El> {
 	}
 }
 
-class Win {
+/** Methods whose native target is the exact window id, not the result of a new visible-window search. */
+class WindowAccess {
 	readonly id: string;
+	readonly #session: NativeDesktopSession;
+	readonly #getContext: RunContextAccessor;
+	readonly #observer: InputObserver;
+	readonly #window: InputWindow;
+
+	constructor(
+		session: NativeDesktopSession,
+		getContext: RunContextAccessor,
+		observer: InputObserver,
+		window: InputWindow,
+	) {
+		this.#session = session;
+		this.#getContext = getContext;
+		this.#observer = observer;
+		this.#window = window;
+		this.id = window.id;
+	}
+
+	get menu() {
+		return {
+			items: async (...path: string[] | [path?: string | string[]]): Promise<MenuItem[]> => {
+				const context = this.#getContext();
+				// On macOS the read makes the window key first, so it is not inspection-only.
+				guardRun(context, "menu.items");
+				// An omitted path, or one passed on as `undefined`, lists the top-level menus.
+				const segments =
+					path.length <= 1 && path[0] === undefined
+						? undefined
+						: menuPath("menu.items", path, { allowEmpty: true });
+				return await this.#observer.control(context.signal, this.#window, "menu.items", async () => {
+					const items = await this.#session.menuItems(this.id, segments);
+					return segments?.length ? await this.#menuTree(items, context.signal) : items;
+				});
+			},
+			select: async (...path: [string, ...string[]] | [string[]]): Promise<void> => {
+				const context = this.#getContext();
+				guardRun(context, "menu.select");
+				const segments = menuPath("menu.select", path);
+				await this.#observer.control(context.signal, this.#window, "menu.select", () =>
+					this.#session.menuSelect(this.id, segments),
+				);
+			},
+		};
+	}
+
+	async #menuTree(items: MenuItem[], signal: AbortSignal): Promise<MenuItem[]> {
+		const listed: MenuItem[] = [];
+		let budget = MENU_TREE_LIMIT - items.length;
+		const visit = async (level: MenuItem[]): Promise<void> => {
+			for (const item of level) {
+				listed.push(item);
+				if (!item.hasSubmenu || !item.enabled || budget <= 0) continue;
+				let children: MenuItem[];
+				try {
+					children = await nativeCall(signal, () => this.#session.menuItems(this.id, item.path));
+				} catch (error) {
+					// A refusal or AX timeout stops expansion, but keeps discovered paths available.
+					if (error instanceof ToolError && MENU_TREE_SKIPPABLE.some(code => error.message.startsWith(code))) {
+						budget = 0;
+						continue;
+					}
+					throw error;
+				}
+				if (children.length > budget) continue;
+				budget -= children.length;
+				await visit(children);
+			}
+		};
+		await visit(items);
+		return listed;
+	}
+
+	async ax(options?: AxOptions): Promise<string> {
+		strictOptions(options, axOptionsKeys, "ax");
+		const { signal } = this.#getContext();
+		const snapshot = await nativeCall(signal, () => this.#session.axSnapshot(this.id, options));
+		this.#observer.recordRead(this.#window, snapshot.text, axReadOptions(options));
+		return treeText(snapshot);
+	}
+
+	async find(query: AxQuery): Promise<El[]> {
+		strictOptions(query, axQueryKeys, "find");
+		const { signal } = this.#getContext();
+		return foundElements(
+			(await nativeCall(signal, () => this.#session.axQuery(this.id, query))).map(node =>
+				this.#observer.element(this.#getContext, node, this.#window),
+			),
+		);
+	}
+}
+
+class Win extends WindowAccess {
 	readonly app: string;
 	readonly title: string;
 	readonly pid?: number;
@@ -1377,10 +1554,10 @@ class Win {
 		observer: InputObserver,
 		window: DesktopWindow,
 	) {
+		super(session, getContext, observer, window);
 		this.#session = session;
 		this.#getContext = getContext;
 		this.#observer = observer;
-		this.id = window.id;
 		this.app = window.app;
 		this.title = window.title;
 		this.pid = window.pid;
@@ -1452,6 +1629,13 @@ class Win {
 		return this.#observer.control(context.signal, { id: this.id, pid: this.pid }, method, dispatch);
 	}
 
+	/** The desktop and display targets drive the user's own input, not a window's background input. */
+	#target(): InputTarget {
+		return this.id === DESKTOP_TARGET || this.id.startsWith("display:")
+			? "screen"
+			: { window: this.id, pid: this.pid };
+	}
+
 	async click(x: number, y: number, options?: ClickOptions): Promise<void> {
 		strictOptions(options, clickOptionsKeys, "click");
 		const context = this.#guardInput("click");
@@ -1468,7 +1652,7 @@ class Win {
 					"click",
 					native.takeover,
 					fallback => this.#session.click(this.id, x, y, { ...native, ...fallback }),
-					this.pid,
+					this.#target(),
 				),
 			{ x, y },
 		);
@@ -1490,7 +1674,7 @@ class Win {
 					"doubleClick",
 					native.takeover,
 					fallback => this.#session.click(this.id, x, y, { ...native, ...fallback }),
-					this.pid,
+					this.#target(),
 				),
 			{ x, y },
 		);
@@ -1515,7 +1699,7 @@ class Win {
 						if (fallback) background = false;
 						return this.#session.moveMouse(this.id, x, y, { ...native, ...fallback });
 					},
-					this.pid,
+					this.#target(),
 				),
 			{ x, y },
 		);
@@ -1526,8 +1710,12 @@ class Win {
 			!backgroundMoveNoted.has(this.#session)
 		) {
 			context.backgroundMoveNote = true;
-			const refuse = context.snapshot.backgroundFallback === "refuse";
-			context.output.push({ type: "text", text: prompt.render(backgroundMoveNote, { refuse }).trim() });
+			const mode = context.snapshot.takeover;
+			const note = prompt.render(backgroundMoveNote, {
+				refuse: mode === "refuse",
+				foreground: mode === "foreground",
+			});
+			context.output.push({ type: "text", text: note.trim() });
 		}
 	}
 
@@ -1557,7 +1745,7 @@ class Win {
 						selection = result?.selection;
 						return result?.focusReturn;
 					},
-					this.pid,
+					this.#target(),
 				),
 			start && { x: start[0], y: start[1] },
 		);
@@ -1587,7 +1775,7 @@ class Win {
 					"scroll",
 					native.takeover,
 					fallback => this.#session.scroll(this.id, x, y, dx, dy, { ...native, ...fallback }),
-					this.pid,
+					this.#target(),
 				),
 			{ x, y },
 		);
@@ -1605,7 +1793,7 @@ class Win {
 				context,
 				native.takeover,
 				fallback => this.#session.typeText(this.id, text, { ...native, ...fallback }),
-				this.pid,
+				this.#target(),
 			),
 		);
 	}
@@ -1622,7 +1810,7 @@ class Win {
 				"press",
 				native.takeover,
 				fallback => this.#session.keyChord(this.id, keys, { ...native, ...fallback }),
-				this.pid,
+				this.#target(),
 			),
 		);
 	}
@@ -1786,7 +1974,7 @@ class Win {
 				"holdKeys",
 				takeover,
 				fallback => this.#session.holdKeys(this.id, keys, { duration, takeover, ...fallback }),
-				this.pid,
+				this.#target(),
 			),
 		);
 	}
@@ -1810,7 +1998,7 @@ class Win {
 					"holdMouse",
 					takeover,
 					fallback => this.#session.holdMouse(this.id, x, y, { ...native, ...fallback }),
-					this.pid,
+					this.#target(),
 				),
 			{ x, y },
 		);
@@ -1830,70 +2018,14 @@ class Win {
 			),
 		);
 		const screenshot = await emitScreenshot(context, result.capture, options);
-		if (!options?.silent) context.output.push({ type: "text", text: result.accessibility.text });
+		const ax = treeText(result.accessibility);
+		if (!options?.silent) context.output.push({ type: "text", text: ax });
 		return {
 			...screenshot,
-			ax: result.accessibility.text,
+			ax,
 			nodeCount: result.accessibility.nodeCount,
 			truncated: result.accessibility.truncated,
 		};
-	}
-
-	get menu() {
-		return {
-			items: async (...path: string[] | [path?: string | string[]]): Promise<MenuItem[]> => {
-				const context = this.#getContext();
-				// On macOS the read makes the window key first, so it is not inspection-only.
-				guardRun(context, "menu.items");
-				// An omitted path, or one passed on as `undefined`, lists the top-level menus.
-				const segments =
-					path.length <= 1 && path[0] === undefined
-						? undefined
-						: menuPath("menu.items", path, { allowEmpty: true });
-				return await this.#observer.control(
-					context.signal,
-					{ id: this.id, pid: this.pid },
-					"menu.items",
-					async () => {
-						const items = await this.#session.menuItems(this.id, segments);
-						return segments?.length ? await this.#menuTree(items, context.signal) : items;
-					},
-				);
-			},
-			select: async (...path: [string, ...string[]] | [string[]]): Promise<void> => {
-				const context = this.#getContext();
-				guardRun(context, "menu.select");
-				const segments = menuPath("menu.select", path);
-				await this.#control("menu.select", () => this.#session.menuSelect(this.id, segments));
-			},
-		};
-	}
-
-	async #menuTree(items: MenuItem[], signal: AbortSignal): Promise<MenuItem[]> {
-		const listed: MenuItem[] = [];
-		let budget = MENU_TREE_LIMIT - items.length;
-		const visit = async (level: MenuItem[]): Promise<void> => {
-			for (const item of level) {
-				listed.push(item);
-				if (!item.hasSubmenu || !item.enabled || budget <= 0) continue;
-				let children: MenuItem[];
-				try {
-					children = await nativeCall(signal, () => this.#session.menuItems(this.id, item.path));
-				} catch (error) {
-					// A refusal or AX timeout stops expansion, but keeps discovered paths available.
-					if (error instanceof ToolError && MENU_TREE_SKIPPABLE.some(code => error.message.startsWith(code))) {
-						budget = 0;
-						continue;
-					}
-					throw error;
-				}
-				if (children.length > budget) continue;
-				budget -= children.length;
-				await visit(children);
-			}
-		};
-		await visit(items);
-		return listed;
 	}
 
 	async bringToCurrentSpace(): Promise<void> {
@@ -1913,25 +2045,6 @@ class Win {
 			`window ${this.id}`,
 		);
 		await this.#control("raise", () => this.#session.raiseWindow(this.id));
-	}
-
-	async ax(options?: AxOptions): Promise<string> {
-		strictOptions(options, axOptionsKeys, "ax");
-		const { signal } = this.#getContext();
-		const text = (await nativeCall(signal, () => this.#session.axSnapshot(this.id, options))).text;
-		this.#observer.recordRead({ id: this.id, pid: this.pid }, text, axReadOptions(options));
-		return text;
-	}
-
-	async find(query: AxQuery): Promise<El[]> {
-		strictOptions(query, axQueryKeys, "find");
-		const { signal } = this.#getContext();
-		const window = { id: this.id, pid: this.pid };
-		return foundElements(
-			(await nativeCall(signal, () => this.#session.axQuery(this.id, query))).map(node =>
-				this.#observer.element(this.#getContext, node, window),
-			),
-		);
 	}
 
 	ref(ref: string): ElRef {
@@ -2191,11 +2304,19 @@ class InputObserver {
 		}
 	}
 }
+
+interface WindowObservation {
+	ax?: AxTree;
+	error?: string;
+	frame?: DesktopCapture;
+	frameError?: string;
+}
+
 /** Immutable readback captured before another cell can change the desktop. */
 interface CellObservation {
 	pending: PendingSettle;
 	roster?: DesktopWindow[];
-	windows: Map<string, { text?: string; error?: string; frame?: DesktopCapture; frameError?: string }>;
+	windows: Map<string, WindowObservation>;
 	desktopFrame?: DesktopCapture;
 	desktopError?: string;
 	capturedAt: number;
@@ -2410,7 +2531,7 @@ export class ComputerWorkerCore {
 			const { displayTurn } = active;
 			if (displayTurn !== undefined && displayTurn > this.#releasedTurn) session.holdDisplayUntilReleased();
 			// Revoke a grant acquired before the user chose background-only input.
-			if (message.session.backgroundFallback === "refuse" && session.controlState().active) session.releaseControl();
+			if (message.session.takeover === "refuse" && session.controlState().active) session.releaseControl();
 			const observer = (this.#observer ??= new InputObserver(session, this.#currentRunContext));
 			let body: () => Promise<unknown>;
 			if (message.type === "settle") {
@@ -2630,15 +2751,13 @@ export class ComputerWorkerCore {
 			const caps = { maxWidth: context.snapshot.captureMaxWidth, maxHeight: context.snapshot.captureMaxHeight };
 			for (const touched of pending.touched) {
 				if (observation.roster && !observation.roster.some(window => window.id === touched.id)) continue;
-				const read: { text?: string; error?: string; frame?: DesktopCapture; frameError?: string } = {};
+				const read: WindowObservation = {};
 				observation.windows.set(touched.id, read);
 				try {
-					read.text = (
-						await Promise.race([
-							nativeCall(readSignal, () => session.axSnapshot(touched.id, touched.options)),
-							timeout.promise,
-						])
-					).text;
+					read.ax = await Promise.race([
+						nativeCall(readSignal, () => session.axSnapshot(touched.id, touched.options)),
+						timeout.promise,
+					]);
 				} catch (error) {
 					read.error = failure(error);
 				}
@@ -2705,9 +2824,9 @@ export class ComputerWorkerCore {
 			// Baselines and pixel modes belong to the moment before the later cell
 			// ran too. In particular A must not say "(was B)" when B settles first.
 			const captured = observation.pending.touched.find(candidate => candidate.id === touched.id) ?? touched;
-			if (read?.text !== undefined) {
-				const change =
-					captured.baseline === undefined ? undefined : diffTree(captured.baseline, read.text, diffLineRuns);
+			const ax = read?.ax;
+			if (ax !== undefined) {
+				const change = captured.baseline === undefined ? undefined : diffTree(captured.baseline, ax.text, diffLineRuns);
 				const rendered = renderReadBack({
 					touched: {
 						...captured,
@@ -2716,25 +2835,24 @@ export class ComputerWorkerCore {
 						screenshot: !frozen && captured.screenshot,
 					},
 					window,
-					text: read.text,
+					text: ax.text,
 					change,
 					sinceInputMs: observation.capturedAt - pending.lastInputAt,
 				});
 				// An elided tree is not a complete model-visible baseline.
 				if (!frozen && !rendered.includes(" rows elided to fit "))
-					observer.ledger.recordShown(cellId, { id: touched.id, pid: window?.pid }, read.text, captured.options);
-				sections.push(
-					frozen
-						? rendered
-								.split("\n")
-								.map(line => {
-									const row = parseTreeRow(line);
-									return row ? line.slice(0, row.refStart) + line.slice(row.refEnd) : line;
-								})
-								.join("\n")
-								.replace("; refs renewed", "; historical refs omitted")
-						: rendered,
-				);
+					observer.ledger.recordShown(cellId, { id: touched.id, pid: window?.pid }, ax.text, captured.options);
+				const report = frozen
+					? rendered
+							.split("\n")
+							.map(line => {
+								const row = parseTreeRow(line);
+								return row ? line.slice(0, row.refStart) + line.slice(row.refEnd) : line;
+							})
+							.join("\n")
+							.replace("; refs renewed", "; historical refs omitted")
+					: rendered;
+				sections.push(ax.covered ? `${report}\n${COVERED_TREE_NOTICE}` : report);
 			} else
 				sections.push(
 					renderUnreadable(
@@ -2813,9 +2931,11 @@ export class ComputerWorkerCore {
 				if (typeof value !== "function") return value;
 				return (...args: unknown[]): unknown => {
 					this.#checkEscape();
-					this.#observer?.checkNativeDispatch();
+					// The foreground takeover policy reads the roster before sending anything.
+					const observer = property === "listWindows" ? undefined : this.#observer;
+					observer?.checkNativeDispatch();
 					const result = Reflect.apply(value, target, args);
-					this.#observer?.noteNativeDispatch();
+					observer?.noteNativeDispatch();
 					if (!(result instanceof Promise)) return result;
 					return result.then(
 						settled => {
@@ -2984,6 +3104,13 @@ export class ComputerWorkerCore {
 			focused: false,
 		});
 		return {
+			// Direct helpers from both preludes already carry the id from a resolved handle.
+			windowAccess: (id: string): WindowAccess => {
+				validateString(id, "window id", { nonEmpty: true });
+				if (id.toLowerCase() === "desktop" || id.startsWith("display:"))
+					throw new ToolError("Expected a window id");
+				return new WindowAccess(session, getContext, observer, { id });
+			},
 			capabilities: (): DesktopCapabilities => {
 				const { signal } = getContext();
 				throwIfAborted(signal);
