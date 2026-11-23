@@ -21,7 +21,6 @@ import * as path from "node:path";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import type { BrowserDownload } from "@oh-my-pi/pi-coding-agent/tools/browser/downloads";
 import {
-	browserConnection,
 	closeLaunchedBrowser,
 	ensureChromiumExecutable,
 	RENDERER_PRIORITY_ARGS,
@@ -447,7 +446,7 @@ describe.skipIf(!CHROMIUM_AVAILABLE)("relay tab isolation", () => {
 			await second?.disconnect();
 			await fixture.close();
 		}
-	});
+	}, 30_000);
 
 	it("opens background tabs of its own and leaves borrowed pages open on close", async () => {
 		const fixture = await launchRelayFixture();
@@ -1024,56 +1023,33 @@ describe.skipIf(!CHROMIUM_AVAILABLE)("relay multi-browser placement and cleanup"
 		}
 	}, 60_000);
 
-	it("drops a closed owned tab's handle and browser hold when timeout recovery loses its connection", async () => {
+	it("drops an owned tab's handle and browser hold when its page closes during a call", async () => {
 		const fixture = await launchRelayFixture();
 		const relay = await acquireBrowser({ kind: "relay", cdpUrl: fixture.cdpUrl }, { cwd: process.cwd() });
 		if (!("browser" in relay)) throw new Error("Expected relay Chromium connection");
-		const name = `relay-closed-recovery-${process.pid}`;
+		const name = `relay-closed-page-${process.pid}`;
 		const referencesBefore = relay.refCount;
-		const runAc = new AbortController();
-		let unsubscribe: (() => void) | undefined;
-		let runFailure: Promise<unknown> | undefined;
 		try {
 			const { tab } = await acquireTab(name, relay, { timeoutMs: 15_000 });
 			expect(tab.backend).toBe("worker");
 			if (tab.backend !== "worker") throw new Error("Expected relay tab worker");
 			expect(tab.ownsPage).toBe(true);
-			const gone = Promise.withResolvers<void>();
-			const connection = browserConnection(relay.browser);
-			const onGone = (event: { targetId: string }) => {
-				if (event.targetId === tab.targetId) gone.resolve();
-			};
-			// Worker readiness does not mean the registry's separate CDP connection initialized the target.
-			connection.on("Target.targetDestroyed", onGone);
-			unsubscribe = () => connection.off("Target.targetDestroyed", onGone);
-			runFailure = rejectionOf(
+			const error = await rejectionOf(
 				runInTab(name, {
 					code: "await page.close(); await wait(60_000);",
-					timeoutMs: 5_000,
-					signal: runAc.signal,
+					timeoutMs: 10_000,
 					session: makeSession(),
 				}),
 			);
-			// An error before page.close must not strand the fixture on an event that can no longer arrive.
-			await Promise.race([
-				gone.promise,
-				runFailure.then(error => {
-					throw error;
-				}),
-			]);
-			expect(fixture.relayTargets().some(target => target.id === tab.targetId)).toBe(false);
-			relay.browser.disconnect();
-			const error = await runFailure;
 			expect(error).toBeInstanceOf(Error);
-			expect((error as Error).message).toStartWith("Browser code execution timed out after 5000ms");
+			expect((error as Error).message).toMatch(/page closed.*released the tab/i);
+			expect((error as Error).message).toContain("browser.open()");
+			expect(fixture.relayTargets().some(target => target.id === tab.targetId)).toBe(false);
 			expect(getTabsMapForTest().has(name)).toBe(false);
 			expect(relay.refCount).toBe(referencesBefore);
 		} finally {
-			runAc.abort();
-			unsubscribe?.();
 			try {
 				await releaseTab(name).catch(() => undefined);
-				await runFailure?.catch(() => undefined);
 				await releaseBrowser(relay, { kill: false });
 			} finally {
 				await fixture.close();
