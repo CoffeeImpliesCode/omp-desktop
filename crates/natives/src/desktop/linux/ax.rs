@@ -658,7 +658,10 @@ impl AtSpiAx {
 		if app.is_null() {
 			return Ok(false);
 		}
-		Ok(Self::frames(connection, &app, reply_timeout, alert_windows).await?.len() == 1)
+		Ok(Self::frames(connection, &app, reply_timeout, alert_windows)
+			.await?
+			.len()
+			== 1)
 	}
 
 	async fn component<'a>(
@@ -2011,8 +2014,7 @@ impl AxBackend for AtSpiAx {
 			})
 			.await??;
 			let sole_frame = has_niri
-				&& Self::sole_frame(connection, &proxy, self.reply_timeout, self.alert_windows)
-					.await?;
+				&& Self::sole_frame(connection, &proxy, self.reply_timeout, self.alert_windows).await?;
 			let id = native_window_for_frame(
 				windows,
 				|window| owner_serves_window(pid, window, compositor),

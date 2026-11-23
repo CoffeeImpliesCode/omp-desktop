@@ -666,9 +666,7 @@ impl Request {
 			Self::RaiseWindow { id, .. } | Self::BringToCurrentSpace { id, .. } => {
 				Some(AppAccess::Input(id))
 			},
-			Self::Control { action: ControlAction::FocusWindow(id), .. } => {
-				Some(AppAccess::Input(id))
-			},
+			Self::Control { action: ControlAction::FocusWindow(id), .. } => Some(AppAccess::Input(id)),
 			Self::AxPerform { reference, .. }
 			| Self::AxSetValue { reference, .. }
 			| Self::AxSelectText { reference, .. }
@@ -2334,30 +2332,27 @@ impl SessionCore {
 		// permission prompt) or for another session's input lock gives up
 		// before this caller does.
 		let token = token.replying_by(reply_by);
-		tx.send(QueuedRequest {
-			request,
-			token,
-			_pending: PendingRequest::new(&self.in_flight),
-		})
-		.map_err(|_| DesktopError::internal("native desktop worker stopped unexpectedly"))
-		.and_then(|()| {
-			wait(&rxr, wait_by).map_err(|e| {
-				let expired = matches!(e, flume::RecvTimeoutError::Timeout);
-				let dispatched = expired && fence.as_ref().is_some_and(|fence| fence.abandon_reply());
-				self.display_awake.cancel_and_release(&self.cancellation);
-				if dispatched {
-					return DesktopError::new(
-						error::ErrorCode::AxUnconfirmed,
-						"desktop action may already have been sent or may still take effect, but the \
-						 operation did not reply in time; inspect before retrying",
-					);
-				}
-				if expired && fence.is_some() {
-					return control::abandoned_before_dispatch();
-				}
-				DesktopError::timeout(format!("native desktop operation did not complete: {e}"))
-			})
-		})?
+		tx.send(QueuedRequest { request, token, _pending: PendingRequest::new(&self.in_flight) })
+			.map_err(|_| DesktopError::internal("native desktop worker stopped unexpectedly"))
+			.and_then(|()| {
+				wait(&rxr, wait_by).map_err(|e| {
+					let expired = matches!(e, flume::RecvTimeoutError::Timeout);
+					let dispatched =
+						expired && fence.as_ref().is_some_and(|fence| fence.abandon_reply());
+					self.display_awake.cancel_and_release(&self.cancellation);
+					if dispatched {
+						return DesktopError::new(
+							error::ErrorCode::AxUnconfirmed,
+							"desktop action may already have been sent or may still take effect, but the \
+							 operation did not reply in time; inspect before retrying",
+						);
+					}
+					if expired && fence.is_some() {
+						return control::abandoned_before_dispatch();
+					}
+					DesktopError::timeout(format!("native desktop operation did not complete: {e}"))
+				})
+			})?
 	}
 
 	fn close(&self) -> CoreResult<()> {

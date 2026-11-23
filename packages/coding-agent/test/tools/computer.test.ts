@@ -8083,7 +8083,11 @@ describe("computer.takeover opt-in modes, where omp decides", () => {
 		}
 		const native = new MacSession();
 		native.front = false;
-		const result = await run(native, 'await (await desktop.window("42")).move(1, 2);', "foreground");
+		const result = await run(
+			native,
+			'const win = await desktop.window("42"); await win.screenshot({ silent: true }); await win.move(1, 2);',
+			"foreground",
+		);
 		if (!result.ok) throw new Error(result.error.message);
 		const [note] = result.payload.displays.flatMap(block => (block.type === "text" ? [block.text] : []));
 		expect(note).toStartWith("move ran in the background, which gives the app no hover");

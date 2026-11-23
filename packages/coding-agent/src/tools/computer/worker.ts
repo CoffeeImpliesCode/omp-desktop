@@ -2826,7 +2826,8 @@ export class ComputerWorkerCore {
 			const captured = observation.pending.touched.find(candidate => candidate.id === touched.id) ?? touched;
 			const ax = read?.ax;
 			if (ax !== undefined) {
-				const change = captured.baseline === undefined ? undefined : diffTree(captured.baseline, ax.text, diffLineRuns);
+				const change =
+					captured.baseline === undefined ? undefined : diffTree(captured.baseline, ax.text, diffLineRuns);
 				const rendered = renderReadBack({
 					touched: {
 						...captured,

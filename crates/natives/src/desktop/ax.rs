@@ -2807,7 +2807,8 @@ mod tests {
 		let mut registry = AxRegistry::default();
 		let window = window();
 		control::with_token_for_test(&token, || {
-			let snapshot = snapshot(&mut backend, &mut registry, &window, &AxSnapshotOptions::default());
+			let snapshot =
+				snapshot(&mut backend, &mut registry, &window, &AxSnapshotOptions::default());
 			assert_eq!(snapshot.err().map(|error| error.code), Some(ErrorCode::Cancelled));
 			let found = query(&mut backend, &mut registry, &window, &AxQuery::default());
 			assert_eq!(found.err().map(|error| error.code), Some(ErrorCode::Cancelled));
