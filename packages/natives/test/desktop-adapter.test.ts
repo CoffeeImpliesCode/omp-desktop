@@ -38,6 +38,9 @@ class CurrentDesktopSession {
 	}
 }
 
+/** A native session class shape whose prototype has exactly `methods`. */
+const abi = (...methods: string[]) => ({ prototype: Object.fromEntries(methods.map(name => [name, () => {}])) });
+
 describe("desktop native ABI requirements", () => {
 	it("permits current ABI construction without constructing during adaptation", () => {
 		let constructions = 0;
@@ -81,17 +84,14 @@ describe("desktop native ABI requirements", () => {
 	});
 
 	it.each([
-		["missing desktop export", undefined],
-		[
-			"legacy execute ABI",
-			class {
-				execute() {}
-			},
-		],
-	])("defers rejection of %s until desktop use without constructing the addon", (_label, NativeSession) => {
+		["missing desktop export", undefined, /^Unsupported:/],
+		["legacy execute ABI", abi("execute"), /^Unsupported:/],
+		["pre-zoom ABI", abi("click", "cancel"), /captureRegion/],
+		["uncancellable ABI", abi("click", "captureRegion"), /cancel/],
+	])("defers rejection of a %s until desktop use", (_label, NativeSession, message) => {
 		// Importing the shared native module must remain safe for non-desktop tools.
 		const DesktopSession = adaptDesktopSession(NativeSession);
-		expect(() => new DesktopSession({ display: "active" })).toThrow(/^Unsupported:/);
+		expect(() => new DesktopSession({ display: "active" })).toThrow(message);
 	});
 
 	it("rejects an addon built before the turn-scoped display hold", () => {
@@ -112,15 +112,9 @@ describe("desktop native ABI requirements", () => {
 	});
 
 	it("rejects an addon built before the Escape stop count", () => {
-		// Every method present, so only the getter can decide; without it the worker reads each run as stopped.
+		// Every method present, so only the getter decides; without it the worker reads each run as stopped.
 		const prototype = (escapeStops: boolean) =>
-			new Proxy(
-				{},
-				{
-					get: () => () => {},
-					has: (_target, key) => escapeStops || key !== "escapeStops",
-				},
-			);
+			new Proxy({}, { get: () => () => {}, has: (_target, key) => escapeStops || key !== "escapeStops" });
 		const Current = { prototype: prototype(true), abiVersion: () => 1 };
 		expect<unknown>(adaptDesktopSession(Current)).toBe(Current);
 		const Stale = adaptDesktopSession({ prototype: prototype(false), abiVersion: () => 1 });
@@ -134,7 +128,6 @@ describe("lazy desktop exports", () => {
 	});
 
 	it("report a stale addon's missing Escape exports with the stale-addon stub", () => {
-		// A workspace addon built before the Escape exports, which the loader tolerates as stale.
 		const missingNativeExport = loaderState.missingNativeExport;
 		const stale = {
 			path: "/w/packages/natives/native/pi_natives.darwin-arm64.node",

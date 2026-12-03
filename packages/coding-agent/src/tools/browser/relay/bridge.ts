@@ -26,6 +26,7 @@ import { VERSION } from "@oh-my-pi/pi-utils/dirs";
 import { type CollabHostSnapshot, listCollabHosts, resolveCollabHostLink } from "../../../collab/registry";
 import { BROWSER_PAGE_PROTOCOL_TIMEOUT_MS } from "../launch";
 import { readRelayInstalls } from "./installs";
+import { listPanelPastSessions } from "./panel-sessions";
 import type {
 	ExtToRelayMessage,
 	HiddenFrame,
@@ -34,6 +35,7 @@ import type {
 	PanelCall,
 	PanelCollabHost,
 	PanelInstall,
+	PanelPastSession,
 	RelayExtensionStamp,
 	RelayRpcRequest,
 	RelayToExtMessage,
@@ -148,7 +150,8 @@ class CdpConnection {
 
 /**
  * Local state a side panel's calls read: the collab registry (live omp sessions it can attach to, and their control
- * links) and the extension install registry. The bridge reads this machine's unless a test substitutes its own.
+ * links), the extension install registry, and the panel's past chats. The bridge reads this machine's unless a test
+ * substitutes its own.
  */
 export interface RelayBridgePanelSources {
 	/** Live local collab hosts, as {@link listCollabHosts} lists them. */
@@ -157,6 +160,8 @@ export interface RelayBridgePanelSources {
 	controlLink(instanceId: string): Promise<string>;
 	/** Registered extension install folders, as {@link readRelayInstalls} reports them. */
 	installs(): Promise<PanelInstall[]>;
+	/** The panel's past chats started in any of `cwds`, as {@link listPanelPastSessions} lists them. */
+	pastSessions(cwds: readonly string[]): Promise<PanelPastSession[]>;
 }
 
 /** This machine's registries. */
@@ -164,6 +169,7 @@ const LOCAL_PANEL_SOURCES: RelayBridgePanelSources = {
 	listHosts: () => listCollabHosts(),
 	controlLink: async instanceId => (await resolveCollabHostLink(instanceId, "control")).url,
 	installs: () => readRelayInstalls(),
+	pastSessions: cwds => listPanelPastSessions(cwds),
 };
 
 /** Transport replacement is retryable and must not permanently ban a tab. */
@@ -836,7 +842,7 @@ export class RelayBridge {
 		socket.send(JSON.stringify(reply));
 	}
 
-	async #runCall(call: PanelCall): Promise<PanelCollabHost[] | { url: string } | PanelInstall[]> {
+	async #runCall(call: PanelCall): Promise<PanelCollabHost[] | { url: string } | PanelInstall[] | PanelPastSession[]> {
 		switch (call?.op) {
 			case "collabHosts":
 				return (await this.#panelSources.listHosts()).map(panelCollabHost);
@@ -845,6 +851,10 @@ export class RelayBridge {
 				return { url: await this.#panelSources.controlLink(call.instanceId) };
 			case "installs":
 				return await this.#panelSources.installs();
+			case "pastSessions":
+				if (!Array.isArray(call.cwds) || !call.cwds.every(cwd => typeof cwd === "string"))
+					throw new Error("pastSessions requires the cwds to list");
+				return await this.#panelSources.pastSessions(call.cwds);
 			default:
 				throw new Error(`unknown panel call ${JSON.stringify(call)}`);
 		}
@@ -1905,24 +1915,28 @@ export class RelayBridge {
 					});
 				})) as { tab: TabSnapshot };
 				this.#onTabUpsert(result.tab, inst.instanceId);
+				const createdKey = tabKeyOf(inst.code, result.tab.tabId);
+				const created = this.#tabs.get(createdKey);
+				if (created) created.createdByRelay = true;
 				// The client left while Chrome created the tab (omp gave up on a slow open), so nobody
 				// can learn its id to close it later: close it now instead of leaving it in the user's browser.
 				if (this.#conns.get(conn.id) !== conn) {
-					await this.#closeTab(tabKeyOf(inst.code, result.tab.tabId), result.tab.tabId, inst);
+					await this.#closeTab(createdKey, result.tab.tabId, inst);
 					return;
 				}
 				// Creating a tab is an explicit act of driving it.
-				const createdKey = tabKeyOf(inst.code, result.tab.tabId);
-				const createdTab = this.#tabs.get(createdKey);
-				if (createdTab) createdTab.createdByRelay = true;
 				this.#claimTab(conn, createdKey);
 				// Puppeteer waits for the new page's auto-attach. Answer once it settled: a tab Chrome refuses (an
 				// extension debugger policy refuses every tab) would otherwise hold the open for its whole timeout.
-				const created = this.#tabs.get(createdKey);
 				if (conn.autoAttach && created && !(await this.#ensureAttached(created)) && created.refusal) {
 					const refusal = created.refusal;
 					await this.#closeTab(createdKey, created.tabId, inst).catch(() => undefined);
-					this.#replyError(conn, msg, `Chrome refused to attach to the new tab: ${refusal}`);
+					// Chrome's text for a tab another debugger client holds: for one it just created, a client that takes
+					// every new tab.
+					const reason = /Another debugger is already attached/i.test(refusal)
+						? `${refusal.replace(/\.+$/, "")}. Something in this Chrome attaches a debugger to every new tab: an extension using chrome.debugger, a second copy of the omp extension included. Turn it off at chrome://extensions, or, when the user's session is not needed, open the tab in omp's own browser with app: "own"`
+						: refusal;
+					this.#replyError(conn, msg, `Chrome refused to attach to the new tab: ${reason}`);
 					return;
 				}
 				this.#reply(conn, msg, { targetId: pageTargetIdFromKey(createdKey) });

@@ -6,9 +6,9 @@ backend probes the inherited Wayland socket or configured socket path; only a
 conclusively stale endpoint permits X11 fallback. Xwayland is rootless on niri,
 so an X11 root-window capture cannot replace native Wayland capture.
 
-The build below embeds both native addon variants. The fork keeps every
-authorized monitor stream and exact niri window capture, and integrates upstream
-v19.1.1 (`31ffee51`).
+The build below embeds the native addon. The fork keeps every authorized
+monitor stream and exact niri window capture, and integrates upstream
+v19.4.1 (`4d358eb9`).
 
 ## Why a hand-dropped addon is not enough
 
@@ -38,67 +38,40 @@ bun install --frozen-lockfile --ignore-scripts
 
 ## Build
 
-Run every command from the checkout root. Both native variants are required
-because the executable may run on x64 hosts with different ISA support:
+Run every command from the checkout root. On x64 the build script defaults to
+one addon for x86-64-v2 CPUs. Leave `RUSTFLAGS` unset to use that default.
+The Nix shell supplies `OMP_NATIVE_RUNTIME_LIBRARY_PATH` for the addon's
+RUNPATH, including PipeWire and voice libraries.
 
 ```sh
 export CARGO_BUILD_JOBS=2
 
-# Locate the runtime PipeWire library for the addon's RUNPATH.
-pkg-config --modversion libpipewire-0.3
-RP="$(pkg-config --variable=libdir libpipewire-0.3)"
+bun --cwd=packages/natives run build:bindings
 
-# Build baseline and modern addons. RUSTFLAGS must include the ISA floor.
-# Each variant keeps its own target dir: different rustflags invalidate
-# cargo's fingerprints, so a shared dir recompiles everything twice.
-cd packages/natives
-CARGO_TARGET_DIR="$PWD/../../target/baseline" \
-RUSTFLAGS="-C target-cpu=x86-64-v2 -C link-arg=-Wl,-rpath,$RP" \
-  OMP_NATIVE_X64_VARIANT=baseline bun scripts/build-bindings.ts
-CARGO_TARGET_DIR="$PWD/../../target/modern" \
-RUSTFLAGS="-C target-cpu=x86-64-v3 -C link-arg=-Wl,-rpath,$RP" \
-  OMP_NATIVE_X64_VARIANT=modern bun scripts/build-bindings.ts
-cd ../..
-
-# Builds docs, stats, and tool views, then embeds the matching native addons
-# in memory and writes the standalone binary to packages/coding-agent/dist/omp.
+# Builds docs, stats, and tool views, then embeds the native addon in memory.
+# The standalone binary is packages/coding-agent/dist/omp.
 bun --cwd=packages/coding-agent run build
 ```
 
-The coding-agent build script generates and resets the stats asset itself.
-`compile-binary.ts` embeds both addons and the manifest in memory; do not run
-the removed `gen:native` scripts or reset native files before the build.
-
-### Why `RUSTFLAGS` is set explicitly
-
-`build-bindings.ts` pins the ISA floor only while `RUSTFLAGS` is unset. The Nix
-rpath must arrive through `RUSTFLAGS`, so include the ISA flag in the same value
-or the baseline and modern files can contain the same host-specific build.
-
-### Both variants are required
-
-`embed-native.ts` embeds each available addon and rejects a version stamp that
-does not match `packages/natives/package.json`. Embedding only `modern` leaves
-hosts without AVX2 loading an AVX2 binary. The fork's
-`OMP_NATIVE_X64_VARIANT` override builds both variants on one host.
+The coding-agent build script generates and resets the stats asset. The
+standalone build rejects an addon whose version stamp does not match
+`packages/natives/package.json`.
 
 **Desktop ABI.** The JavaScript adapter requires desktop ABI 1 before it
 constructs a native session. Method names alone cannot prove compatible drag
 results or control semantics. A stale addon leaves non-desktop tools usable,
-but computer use fails with a rebuild-and-restart instruction. Rebuild both
-variants before compiling the executable; restart existing omp processes.
+but computer use fails with a rebuild-and-restart instruction. Rebuild the
+addon before compiling the executable, then restart existing omp processes.
 
 **Bun runtime.** The standalone binary embeds the Bun used to compile it.
-`packages/coding-agent/package.json` declares the minimum version. The project
-Nix development shell supplies Bun 1.4.4; check `bun --version` before building.
+`packages/coding-agent/package.json` declares the minimum version.
+The Nix development shell supplies the pinned version.
 
 ## Verify
 
 ```sh
 packages/coding-agent/dist/omp --version
 packages/coding-agent/dist/omp --smoke-test
-PI_NATIVE_VARIANT=modern packages/coding-agent/dist/omp --smoke-test
-PI_NATIVE_VARIANT=baseline packages/coding-agent/dist/omp --smoke-test
 ```
 
 `--version` prints the package version compiled into the executable. What is New
@@ -109,7 +82,7 @@ capture. Exercise capture with one screenshot and without interacting with the
 desktop:
 
 ```sh
-PI_NATIVE_VARIANT=modern packages/coding-agent/dist/omp -p --no-session \
+packages/coding-agent/dist/omp -p --no-session \
   'Call computer.capabilities(). If capture is supported, call computer.screenshot() once. Do not click, type, focus, or interact with apps. Do not quote or describe visible content. Report only capture support and screenshot dimensions or the exact failure. If a permission prompt appears, stop.'
 ```
 

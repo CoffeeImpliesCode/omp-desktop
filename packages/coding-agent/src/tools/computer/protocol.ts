@@ -94,7 +94,14 @@ export type ComputerWorkerInbound =
 	 * Re-read what the cell that just ended touched; the result's `returnValue` is the report text or undefined.
 	 * `output` is what the cell printed: an `ax()` tree it carries counts as seen by the model.
 	 */
-	| { type: "settle"; id: string; timeoutMs: number; session: ComputerSessionSnapshot; output: string }
+	| {
+			type: "settle";
+			id: string;
+			timeoutMs: number;
+			session: ComputerSessionSnapshot;
+			output: string;
+			escape: ComputerEscapeScope;
+	  }
 	| { type: "revoke-control"; id: string }
 	/** Agent turn `turn` ended: let the display sleep now, keeping every other piece of session state. */
 	| { type: "release-display"; turn: number }

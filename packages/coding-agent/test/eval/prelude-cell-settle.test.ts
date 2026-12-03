@@ -1,39 +1,27 @@
 import { afterAll, describe, expect, it } from "bun:test";
-import type { AgentToolResult } from "@oh-my-pi/pi-agent-core";
 import type { ImageContent } from "@oh-my-pi/pi-ai";
-import { getThemeByName } from "@oh-my-pi/pi-tui/theme";
-import { evalToolRenderer } from "@oh-my-pi/pi-tui/tools/eval";
+import { staticEnvironment } from "@oh-my-pi/pi-tui/term/paint";
+import { loadThemeSync } from "@oh-my-pi/pi-tui/theme/loader";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { disposeAllVmContexts } from "@oh-my-pi/pi-coding-agent/eval/js/context-manager";
-import type { EvalPreludeContext, EvalPreludeDefinition } from "@oh-my-pi/pi-coding-agent/eval/preludes";
+import type { EvalPreludeCell, HostEvalPreludeDefinition } from "@oh-my-pi/pi-coding-agent/eval/preludes";
 import { disposeAllKernelSessions } from "@oh-my-pi/pi-coding-agent/eval/py/executor";
 import { EvalTool } from "@oh-my-pi/pi-coding-agent/tools/eval";
 import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
+import { evalPresenter } from "../../src/ui/tools/eval";
+import { ToolCall } from "../../src/ui/transcript/tool-block";
+import { plainToolRows } from "../ui/tools/screens";
 
 /** One settled cell as the counting prelude saw it. */
 type Settled = { calls: number; failed: boolean; output?: string };
 
-/** The identity a prelude sees for the eval cell its calls belong to. */
-type PreludeCell = { readonly signal: AbortSignal };
-
-/** What a prelude adds to a cell once that cell has ended. */
-interface SettleReply {
-	text?: string;
-	images?: ImageContent[];
-}
-
-/** Host context carrying the cell a prelude call belongs to. */
-type CellAwareContext = EvalPreludeContext & { cell?: PreludeCell };
-
-/** A prelude definition that may also answer once a cell has ended. */
-type SettlingPrelude = Omit<EvalPreludeDefinition, "invoke"> & {
-	invoke(parameters: unknown, context: CellAwareContext): Promise<AgentToolResult<unknown>>;
-	settleCell(cell: PreludeCell, outcome: { failed: boolean; output: string }): Promise<SettleReply | undefined>;
+type SettlingPrelude = HostEvalPreludeDefinition & {
+	settleCell: NonNullable<HostEvalPreludeDefinition["settleCell"]>;
 };
 
 /** A prelude that counts its calls per cell and reports the count once the cell settles. */
 function countingPrelude(settled: Settled[]): SettlingPrelude {
-	const calls = new Map<PreludeCell, number>();
+	const calls = new Map<EvalPreludeCell, number>();
 	return {
 		name: "counter",
 		documentation: "counter",
@@ -129,13 +117,12 @@ describe("eval prelude cell settlement", () => {
 			expect(text(result).split("counter: 1 call(s) this cell")).toHaveLength(2);
 			expect(settled[0]?.output).not.toContain("counter:");
 
-			const theme = (await getThemeByName("dark"))!;
-			const rendered = Bun.stripANSI(
-				evalToolRenderer
-					.renderResult(result, { expanded: true, isPartial: false, spinnerFrame: 0 }, theme)
-					.render(120)
-					.join("\n"),
-			);
+			const env = staticEnvironment(loadThemeSync("dark"));
+			const call = new ToolCall({ id: `settle-json-${language}`, name: "eval", presenter: evalPresenter });
+			call.setExecutionStarted();
+			call.updateResult(result, false);
+			call.setExpanded(true);
+			const rendered = plainToolRows(call, env, 120).join("\n");
 			expect(rendered).toContain("cell body");
 			expect(rendered.split("counter: 1 call(s) this cell")).toHaveLength(2);
 			expect(rendered.split(marker)).toHaveLength(2);
@@ -242,6 +229,7 @@ describe("eval prelude cell settlement", () => {
 
 	it("drops all replies of a cancelled cell but keeps its already emitted text and image", async () => {
 		const abort = new AbortController();
+		const published: boolean[] = [];
 		const frame =
 			"iVBORw0KGgoAAAANSUhEUgAAAAgAAAAICAYAAADED76LAAAAFklEQVR4nGP8z8DwnwEPYMInOXwUAAASWwIOH0pJXQAAAABJRU5ErkJggg==";
 		const early = countingPrelude([]);
@@ -249,6 +237,9 @@ describe("eval prelude cell settlement", () => {
 			text: "early settlement text",
 			images: [{ type: "image", data: "early-settlement-image", mimeType: "image/png", detail: "original" }],
 		});
+		early.finishCell = (_cell, outcome) => {
+			published.push(outcome.published);
+		};
 		const late = { ...countingPrelude([]), name: "late", exports: [], javascript: "", python: "" };
 		late.settleCell = async () => {
 			abort.abort();
@@ -269,6 +260,7 @@ describe("eval prelude cell settlement", () => {
 		expect(result.content.filter(block => block.type === "image")).toEqual([
 			{ type: "image", data: frame, mimeType: "image/png", detail: "original" },
 		]);
+		expect(published).toEqual([false]);
 	});
 
 	it("delivers settlement frames marked original as captured, and resizes every other one", async () => {
@@ -277,9 +269,13 @@ describe("eval prelude cell settlement", () => {
 		const frame =
 			"iVBORw0KGgoAAAANSUhEUgAAAAgAAAAICAYAAADED76LAAAAFklEQVR4nGP8z8DwnwEPYMInOXwUAAASWwIOH0pJXQAAAABJRU5ErkJggg==";
 		const settled: Settled[] = [];
+		const published: boolean[] = [];
 		const base = countingPrelude(settled);
 		const prelude: SettlingPrelude = {
 			...base,
+			finishCell(_cell, outcome) {
+				published.push(outcome.published);
+			},
 			async settleCell(cell, outcome) {
 				const reply = await base.settleCell(cell, outcome);
 				return reply === undefined
@@ -308,6 +304,7 @@ describe("eval prelude cell settlement", () => {
 		// through the generic path, which lifts anything under 200 px to that edge.
 		expect(await imageSize(original[0]!)).toEqual({ width: 8, height: 8 });
 		expect(Math.min(...Object.values(await imageSize(plain[0]!)))).toBe(200);
+		expect(published).toEqual([true]);
 	});
 
 	for (const language of ["js", "py"] as const) {

@@ -1,21 +1,6 @@
 {
 	/* COMPUTER_OPTION_VALIDATOR */
-	const validateOptions = (label, options) => {
-		if (options === undefined) return {};
-		if (options === null || typeof options !== "object" || Array.isArray(options)) {
-			throw new TypeError(`${label}() expects an options object`);
-		}
-		return options;
-	};
-	const serializeFunction = (label, fn) => {
-		const source = String(fn);
-		if (source.includes("[native code]")) {
-			throw new TypeError(
-				`${label} cannot serialize a native or bound function; pass an arrow or function expression`,
-			);
-		}
-		return source;
-	};
+	/* PRELUDE_ARGUMENTS */
 	const encodeArg = (label, value) => {
 		if (typeof value === "function") return { __omp_fn: serializeFunction(label, value) };
 		if (value instanceof RegExp) return { __omp_re: { source: value.source, flags: value.flags } };
@@ -105,12 +90,9 @@
 		"doubleClick",
 		"focus",
 	];
-	const desktopValueMethods = [
+	const screenValueMethods = [
 		"holdKeys",
 		"holdMouse",
-		"displays",
-		"windows",
-		"workspaces",
 		"screenshot",
 		"zoom",
 		"click",
@@ -120,6 +102,12 @@
 		"scroll",
 		"type",
 		"press",
+	];
+	const desktopValueMethods = [
+		...screenValueMethods,
+		"displays",
+		"windows",
+		"workspaces",
 		"focusWorkspace",
 		"focusDisplay",
 		"moveWorkspaceToDisplay",
@@ -186,6 +174,28 @@
 		defineElementMethods(handle, ref);
 		return Object.freeze(handle);
 	};
+	// Option names each intent helper (`win.act`, `win.expect`) takes, mapped to the host call's parameter names.
+	const intentOptions = {
+		act: { type: "type", setValue: "setValue", threshold: "threshold", dryRun: "dry_run" },
+		expect: { threshold: "threshold" },
+	};
+	const intentCall = async (method, window, field, text, options) => {
+		const label = `win.${method}`;
+		if (typeof text !== "string" || text.trim() === "") {
+			throw new TypeError(`${label}() expects a non-empty ${field} string`);
+		}
+		const opts = validateOptions(label, options);
+		const message = unknownOptionsMessage(opts, Object.keys(intentOptions[method]), label);
+		if (message) {
+			const error = new Error(message);
+			error.name = "ToolError";
+			throw error;
+		}
+		const parameters = { window, [field]: text };
+		for (const key in opts) if (opts[key] !== undefined) parameters[intentOptions[method][key]] = opts[key];
+		const details = await invoke(method, parameters);
+		return details.value;
+	};
 	const makeWindow = snapshot => {
 		const win = {};
 		copyFields(win, windowFields, snapshot);
@@ -215,6 +225,10 @@
 			return observation;
 		});
 		defineMethod(win, "ref", makeRef);
+		defineMethod(win, "act", (intent, options) => intentCall("act", snapshot.id, "intent", intent, options));
+		defineMethod(win, "expect", (condition, options) =>
+			intentCall("expect", snapshot.id, "condition", condition, options),
+		);
 		return Object.freeze(win);
 	};
 	const resolveWindow = async chain => {
@@ -226,11 +240,7 @@
 		const target = {};
 		copyFields(target, ["id"], snapshot);
 		const via = next => [step("display", [snapshot.id]), next];
-		defineValueMethods(
-			target,
-			desktopValueMethods.filter(method => method !== "displays" && method !== "windows"),
-			via,
-		);
+		defineValueMethods(target, screenValueMethods, via);
 		return Object.freeze(target);
 	};
 

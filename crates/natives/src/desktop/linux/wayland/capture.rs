@@ -8,14 +8,20 @@ use std::{
 	time::{Duration, Instant},
 };
 
-use ashpd::desktop::{
-	PersistMode, Session,
-	screencast::{CursorMode, Screencast, SourceType},
+use ashpd::{
+	desktop::{
+		CreateSessionOptions, PersistMode, Session,
+		screencast::{
+			CursorMode, OpenPipeWireRemoteOptions, Screencast, SelectSourcesOptions, SourceType,
+			StartCastOptions,
+		},
+	},
+	enumflags2::BitFlags,
 };
 use image::RgbaImage;
 
 use super::{
-	pipewire::{self, PipeWire, PixelFormat, Plane, SpaHook, SpaPod, StreamEvents, VideoFormat},
+	pipewire::{self, PipeWire, PixelFormat, SpaChunk, SpaHook, SpaPod, StreamEvents, VideoFormat},
 	portal::{read_token, store_token, until_deadline},
 };
 use crate::desktop::{
@@ -42,14 +48,13 @@ struct MonitorStream {
 	size:     Option<(i32, i32)>,
 }
 
-struct ScreenCastSession<'a> {
-	_portal: Screencast<'a>,
-	session: Session<'a, Screencast<'a>>,
+struct ScreenCastSession {
+	session: Session<Screencast>,
 	streams: Vec<MonitorStream>,
 	remote:  OwnedFd,
 }
 
-impl ScreenCastSession<'_> {
+impl ScreenCastSession {
 	fn close(self, runtime: &tokio::runtime::Runtime) {
 		let _ = runtime.block_on(async {
 			tokio::time::timeout(crate::desktop::CLOSE_TIMEOUT, self.session.close()).await
@@ -82,7 +87,7 @@ fn picker_request<'a, T: 'a>(
 	}
 }
 
-async fn open_screencast<'a>() -> CoreResult<ScreenCastSession<'a>> {
+async fn open_screencast() -> CoreResult<ScreenCastSession> {
 	let portal = portal_request(async {
 		Screencast::new()
 			.await
@@ -91,7 +96,7 @@ async fn open_screencast<'a>() -> CoreResult<ScreenCastSession<'a>> {
 	.await?;
 	let session = picker_request(async {
 		portal
-			.create_session()
+			.create_session(CreateSessionOptions::default())
 			.await
 			.map_err(|err| format!("ScreenCast CreateSession: {err}"))
 	})
@@ -102,11 +107,12 @@ async fn open_screencast<'a>() -> CoreResult<ScreenCastSession<'a>> {
 			portal
 				.select_sources(
 					&session,
-					CursorMode::Embedded,
-					SourceType::Monitor.into(),
-					true,
-					restore_token.as_deref(),
-					PersistMode::ExplicitlyRevoked,
+					SelectSourcesOptions::default()
+						.set_cursor_mode(CursorMode::Embedded)
+						.set_sources(BitFlags::from(SourceType::Monitor))
+						.set_multiple(true)
+						.set_restore_token(restore_token.as_deref())
+						.set_persist_mode(PersistMode::ExplicitlyRevoked),
 				)
 				.await
 				.map_err(|err| format!("ScreenCast SelectSources: {err}"))
@@ -114,7 +120,7 @@ async fn open_screencast<'a>() -> CoreResult<ScreenCastSession<'a>> {
 		.await?;
 		let response = picker_request(async {
 			portal
-				.start(&session, None)
+				.start(&session, None, StartCastOptions::default())
 				.await
 				.map_err(|err| format!("ScreenCast Start: {err}"))
 		})
@@ -136,7 +142,7 @@ async fn open_screencast<'a>() -> CoreResult<ScreenCastSession<'a>> {
 		}
 		let remote = portal_request(async {
 			portal
-				.open_pipe_wire_remote(&session)
+				.open_pipe_wire_remote(&session, OpenPipeWireRemoteOptions::default())
 				.await
 				.map_err(|err| format!("ScreenCast OpenPipeWireRemote: {err}"))
 		})
@@ -145,7 +151,7 @@ async fn open_screencast<'a>() -> CoreResult<ScreenCastSession<'a>> {
 	}
 	.await;
 	match opened {
-		Ok((streams, remote)) => Ok(ScreenCastSession { _portal: portal, session, streams, remote }),
+		Ok((streams, remote)) => Ok(ScreenCastSession { session, streams, remote }),
 		Err(error) => {
 			let _ = tokio::time::timeout(crate::desktop::CLOSE_TIMEOUT, session.close()).await;
 			Err(error)
@@ -176,17 +182,14 @@ impl PixelLayout {
 	}
 }
 
-fn rgba_from_buffer(format: &VideoFormat, plane: &Plane<'_>) -> Result<RgbaImage, String> {
-	let offset = plane.chunk.offset as usize;
-	let bytes = plane.chunk.size as usize;
-	let stride = plane.chunk.stride;
+fn rgba_from_buffer(format: &VideoFormat, chunk: SpaChunk, source: &[u8]) -> Result<RgbaImage, String> {
+	let offset = chunk.offset as usize;
+	let bytes = chunk.size as usize;
+	let stride = chunk.stride;
 	if stride <= 0 {
 		return Err(format!("PipeWire returned unsupported frame stride {stride}"));
 	}
 	let stride = stride as usize;
-	let source = plane
-		.memory
-		.ok_or_else(|| "PipeWire frame buffer is not memory-mapped".to_string())?;
 	let end = offset
 		.checked_add(bytes)
 		.ok_or_else(|| "PipeWire frame size overflow".to_string())?
@@ -377,7 +380,9 @@ unsafe extern "C" fn on_process(data: *mut c_void) {
 		// closure is never called for metadata, so it does not map/read pixels.
 		let plane = unsafe { pipewire::first_plane(buffer) }
 			.ok_or_else(|| "PipeWire frame has no data".to_string())?;
-		rgba_from_buffer(&format, &plane)
+		plane
+			.with_memory(|bytes| rgba_from_buffer(&format, plane.chunk, bytes))
+			.unwrap_or_else(|| Err("PipeWire frame buffer is not memory-mapped readable".to_string()))
 	});
 	listener.finish(frame);
 	// SAFETY: `buffer` was dequeued from this stream and is no longer read.
@@ -667,7 +672,7 @@ fn placeable_monitors(streams: &[MonitorStream]) -> Result<(), String> {
 fn capture_streams(
 	pw: &'static PipeWire,
 	runtime: &tokio::runtime::Runtime,
-	session: ScreenCastSession<'_>,
+	session: ScreenCastSession,
 	pixels: bool,
 ) -> Result<Vec<(GrabbedFrame, super::PortalGeometry)>, String> {
 	let outcome = placeable_monitors(&session.streams)
@@ -680,7 +685,7 @@ fn capture_streams(
 /// position and size next to it.
 fn grab_granted_streams(
 	pw: &'static PipeWire,
-	session: &ScreenCastSession<'_>,
+	session: &ScreenCastSession,
 	pixels: bool,
 ) -> Result<Vec<(GrabbedFrame, super::PortalGeometry)>, String> {
 	// A duplicate keeps the session's own handle alive, so the session can

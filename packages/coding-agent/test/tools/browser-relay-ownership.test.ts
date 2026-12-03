@@ -2,7 +2,7 @@
  * Ownership regressions for the relay tab lifecycle.
  *
  * A relay tab is either omp's own (`browser.open` created it) or borrowed from
- * the user (`app.target` adopted an existing tab). Managed close must destroy
+ * the user (`target` adopted an existing tab). Managed close must destroy
  * the first and leave the second alone, and it must do so even when the worker
  * reported the page already closed — a debugger detach retracts the relay
  * target while the physical Chrome tab is still open.
@@ -44,6 +44,7 @@ interface RelayHandle {
 
 /** Worker double that reports its page closed the instant it is asked to close. */
 class ClosedOnRequestWorker {
+	readonly mode = "worker" as const;
 	readonly sent: WorkerInbound[] = [];
 	/** Terminations observed, so a batch release that abandons a tab is visible. */
 	terminations = 0;
@@ -94,21 +95,26 @@ function makeRelayHandle(close: (targetId: string) => Promise<unknown>, targetEx
 	const browser = {
 		connected: true,
 		targets: () => [],
-		target: () => ({ createCDPSession: async () => ({ send, detach: async () => undefined }) }),
 		disconnect: () => {
 			disconnects += 1;
 			browser.connected = false;
 		},
-		_connection: { send, createSession: async () => ({ send, detach: async () => undefined }) },
+		_connection: {
+			send,
+			createSession: () => {
+				throw new Error("The relay exposes no attachable browser target");
+			},
+		},
 	};
 	return {
 		browser: {
 			key: "relay:http://127.0.0.1:1",
 			kind: { kind: "relay", cdpUrl: "http://127.0.0.1:1" },
 			browser: browser as unknown as Browser,
+			wsEndpoint: "ws://127.0.0.1:1/cdp",
 			refCount: 1,
 			stealth: { browserSession: null, override: null },
-		} as unknown as PuppeteerBrowserHandle,
+		},
 		commands,
 		disconnects: () => disconnects,
 	};
@@ -128,7 +134,7 @@ function makeRelayTab(
 		targetId,
 		backend: "worker",
 		state: "alive",
-		info: {},
+		info: { targetId, url: "about:blank", viewport: { width: 800, height: 600 } },
 		pending: new Map(),
 		kindTag: "relay",
 		ownsPage,
@@ -138,7 +144,7 @@ function makeRelayTab(
 		lastActivityAt: Date.now(),
 		frozen: false,
 		worker,
-	} as unknown as WorkerTabSession;
+	};
 }
 
 const names: string[] = [];
@@ -175,7 +181,7 @@ describe("relay tab ownership on managed close", () => {
 	});
 
 	it("never closes a borrowed user tab, even when the relay would refuse", async () => {
-		// `app.target` borrowed this page from the user; the release must not
+		// `target` borrowed this page from the user; the release must not
 		// even ask, or the user's tab is one failed cleanup away from vanishing.
 		const handle = makeRelayHandle(() => Promise.reject(new Error("Refusing to close a borrowed user tab")));
 		const name = register(makeRelayTab(`relay-borrowed-${process.pid}`, handle, false));
