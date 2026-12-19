@@ -8,7 +8,7 @@ so an X11 root-window capture cannot replace native Wayland capture.
 
 The build below embeds the native addon. The fork keeps every authorized
 monitor stream and exact niri window capture, and integrates upstream
-v19.4.1 (`4d358eb9`).
+v19.8.4 (`8894f6f8`).
 
 ## Why a hand-dropped addon is not enough
 

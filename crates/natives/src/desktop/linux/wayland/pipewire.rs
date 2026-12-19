@@ -121,7 +121,12 @@ const SPA_DATA_FLAG_READABLE: u32 = 1 << 0;
 pub(super) const SPA_DIRECTION_INPUT: u32 = 0;
 pub(super) const PW_STREAM_FLAG_AUTOCONNECT: u32 = 1 << 0;
 pub(super) const PW_STREAM_FLAG_MAP_BUFFERS: u32 = 1 << 2;
+pub(super) const PW_STREAM_FLAG_DONT_RECONNECT: u32 = 1 << 7;
 pub(super) const PW_VERSION_STREAM_EVENTS: u32 = 2;
+/// `enum pw_stream_state` values the stream thread acts on.
+pub(super) const PW_STREAM_STATE_ERROR: c_int = -1;
+pub(super) const PW_STREAM_STATE_UNCONNECTED: c_int = 0;
+pub(super) const PW_STREAM_STATE_STREAMING: c_int = 3;
 
 /// `struct spa_dict`.
 #[repr(C)]
@@ -161,7 +166,7 @@ pub(super) struct StreamEvents {
 	io_changed:    Unused,
 	param_changed: Option<unsafe extern "C" fn(*mut c_void, u32, *const SpaPod)>,
 	add_buffer:    Unused,
-	remove_buffer: Unused,
+	remove_buffer: Option<unsafe extern "C" fn(*mut c_void, *mut Buffer)>,
 	process:       Option<unsafe extern "C" fn(*mut c_void)>,
 	drained:       Unused,
 	command:       Unused,
@@ -188,6 +193,14 @@ impl StreamEvents {
 			command:       None,
 			trigger_done:  None,
 		}
+	}
+
+	/// Also notify the listener when the stream frees a buffer.
+	pub(super) const fn with_remove_buffer(
+		self,
+		remove_buffer: unsafe extern "C" fn(*mut c_void, *mut Buffer),
+	) -> Self {
+		Self { remove_buffer: Some(remove_buffer), ..self }
 	}
 }
 

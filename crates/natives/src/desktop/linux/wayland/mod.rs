@@ -26,6 +26,8 @@ use crate::desktop::{
 	},
 };
 
+const PORTAL_MONITOR: &str = "wayland-portal-0";
+
 /// Every window niri reports, or `None` without a readable niri.
 ///
 /// AT-SPI uses it to prove that an accessibility connection serves exactly
@@ -40,6 +42,7 @@ pub(super) fn compositor_windows() -> Option<Vec<DesktopWindow>> {
 pub struct WaylandBackend {
 	display:           DisplaySelector,
 	pipewire:          pipewire::Loaded,
+	shares:            capture::share::Shares,
 	ax:                Option<AtSpiAx>,
 	ax_error:          Option<DesktopError>,
 	input:             Option<libei::Libei>,
@@ -85,6 +88,12 @@ pub(super) fn compositor_pid() -> Option<u32> {
 	(status == 0 && credentials.pid > 0).then_some(credentials.pid as u32)
 }
 
+/// The process name `/proc` reports for `pid`.
+fn process_name(pid: u32) -> Option<String> {
+	let comm = std::fs::read_to_string(format!("/proc/{pid}/comm")).ok()?;
+	Some(comm.trim_end().to_owned())
+}
+
 impl WaylandBackend {
 	pub fn new(display: DisplaySelector) -> Self {
 		// Remove the world-readable RemoteDesktop restore token that pre-#7884
@@ -104,15 +113,19 @@ impl WaylandBackend {
 				let _ = geometry::layout(&mut displays);
 			}
 		}
+		let compositor_pid = compositor_pid();
 		Self {
 			display,
 			pipewire: pipewire::library(),
+			shares: capture::share::Shares::for_compositor(
+				compositor_pid.and_then(process_name).as_deref(),
+			),
 			ax,
 			ax_error,
 			input: None,
 			input_unavailable: OnceCell::new(),
 			displays,
-			compositor_pid: compositor_pid(),
+			compositor_pid,
 			unanswered: Vec::new(),
 		}
 	}
@@ -174,6 +187,15 @@ impl WaylandBackend {
 		self.unanswered = listed.unanswered;
 		Ok(listed.windows)
 	}
+
+	/// niri enriches ordinary captures with output names. Retained shares use
+	/// the portal identity required by scoped capture.
+	fn portal_display_names(&self) -> Vec<DesktopDisplay> {
+		match self.shares {
+			capture::share::Shares::PerCapture => niri::displays().ok().flatten().unwrap_or_default(),
+			capture::share::Shares::Kept(_) => Vec::new(),
+		}
+	}
 }
 
 impl Backend for WaylandBackend {
@@ -214,9 +236,9 @@ impl Backend for WaylandBackend {
 			} else {
 				"unavailable".to_string()
 			},
-			display_count: self.displays.len() as u32,
-			// The live window-control surface is attached centrally from
-			// `Backend::control_capabilities`, which probes niri itself.
+			// Without compositor metadata or a portal capture, the count is
+			// unknown, not zero.
+			display_count: (!self.displays.is_empty()).then_some(self.displays.len() as u32),
 			window_control: None,
 			screen_locked: false,
 			display_asleep: false,
@@ -236,6 +258,76 @@ impl Backend for WaylandBackend {
 		Ok(self.displays.clone())
 	}
 
+	fn validate_scoped_session(&mut self) -> CoreResult<()> {
+		crate::desktop::feed::validate_local_login()
+	}
+
+	fn window_capture_isolated(&self) -> bool {
+		false
+	}
+
+	fn display_feed_supported(&self) -> bool {
+		self.shares.generation().is_some()
+	}
+
+	fn validate_observation_layout(&mut self, frame: &FrameGeometry) -> CoreResult<()> {
+		let generation = frame.source_generation.ok_or_else(|| {
+			DesktopError::unsupported("Wayland coordinate frame has no pinned portal monitor")
+		})?;
+		let (_, geometry, _) = self.shares.pinned(generation, false, &control::check)?;
+		frame.validate_layout(std::slice::from_ref(&geometry.display(0, &[])))
+	}
+
+	fn capture_scoped(
+		&mut self,
+		target: &Target,
+		_caps: &CaptureCaps,
+		base: Option<&FrameGeometry>,
+		_owner: Option<&DesktopWindow>,
+		check: &dyn Fn() -> CoreResult<()>,
+	) -> CoreResult<(RgbaImage, FrameGeometry, crate::desktop::observation::Acquisition)> {
+		check()?;
+		// ScreenCast's Window stream has an opaque stream ID, not an AT-SPI
+		// bus name/object or an authenticated link to our selected window.
+		// Picking a window or cropping a monitor cannot establish this link.
+		if !matches!(target, Target::Display(_))
+			|| !matches!(target.display_selector(), Some(DisplaySelector::Id(id)) if id == PORTAL_MONITOR)
+		{
+			return Err(DesktopError::unsupported(
+				"Wayland scoped capture can only read the exact retained portal monitor; no portal \
+				 window identity maps to this AT-SPI target",
+			));
+		}
+		let generation = match base {
+			None => self.shares.generation(),
+			Some(frame) => frame.source_generation,
+		}
+		.ok_or_else(|| {
+			DesktopError::unsupported(
+				"Wayland has no identified live portal monitor share; scoped reads do not open a \
+				 picker",
+			)
+		})?;
+		let (image, geometry, received) = self.shares.pinned(generation, true, check)?;
+		let image =
+			image.ok_or_else(|| DesktopError::internal("PipeWire omitted the requested pixels"))?;
+		let acquired = crate::desktop::observation::Acquisition::at(received.ok_or_else(|| {
+			DesktopError::capture_failed("PipeWire buffer lacks its acquisition time")
+		})?);
+		let display = geometry.display(0, &[]);
+		let mut frame = FrameGeometry::for_displays(std::slice::from_ref(&display));
+		frame.source_local_only = true;
+		frame.source_generation = Some(generation);
+		frame.source_acquired = Some(acquired);
+		if base.is_some_and(|b| !b.same_scope(&frame)) {
+			return Err(DesktopError::invalid_coordinate_frame(
+				"Wayland portal stream geometry changed",
+			));
+		}
+		self.displays = vec![display];
+		Ok((image, frame, acquired))
+	}
+
 	fn validate_frame_layout(&mut self, frame: &FrameGeometry) -> CoreResult<()> {
 		control::check()?;
 		// A niri window frame is the compositor's render of that window; no
@@ -246,14 +338,14 @@ impl Backend for WaylandBackend {
 		}
 		// ScreenCast exposes geometry only when opening a stream. Enumeration can
 		// use the last snapshot, but coordinate delivery needs fresh bounds.
-		let geometry = capture::geometry(self.pipewire);
+		let geometry = self.shares.geometry(self.pipewire);
 		control::check()?;
 		let geometry = geometry.map_err(|error| {
 			DesktopError::invalid_coordinate_frame(format!(
 				"could not refresh Wayland display geometry: {error}"
 			))
 		})?;
-		let known = niri::displays().ok().flatten().unwrap_or_default();
+		let known = self.portal_display_names();
 		self.displays = geometry::fresh_layout(&geometry, &known)?;
 		frame.validate_layout(&self.displays)
 	}
@@ -324,11 +416,13 @@ impl Backend for WaylandBackend {
 			let frame = FrameGeometry::for_compositor_window(&window, image.width(), image.height());
 			return Ok((image, frame));
 		}
-		// The portal reports the authorized stream geometry. Use niri only
-		// to enrich display names and match known monitors.
-		let known = niri::displays().ok().flatten().unwrap_or_default();
-		let frames = capture::capture(self.pipewire)?;
+		let refresh_layout = matches!(target, Target::Window(_));
+		let capture::PortalCapture { frames, received } =
+			self.shares.capture(self.pipewire, refresh_layout)?;
+		let generation = self.shares.generation();
+		let known = self.portal_display_names();
 		self.displays = geometry::metadata(&frames, &known)?;
+		let acquired = received.map(crate::desktop::observation::Acquisition::at);
 		let explicit = target.display_selector();
 		let selected = selector
 			.or(explicit.as_ref())
@@ -337,7 +431,10 @@ impl Backend for WaylandBackend {
 		match target {
 			Target::Desktop | Target::Display(_) => {
 				let (image, displays) = geometry::compose(frames, &selected, &known)?;
-				let frame = FrameGeometry::for_displays(&displays);
+				let mut frame = FrameGeometry::for_displays(&displays);
+				frame.source_local_only = true;
+				frame.source_generation = generation;
+				frame.source_acquired = acquired;
 				Ok((image, frame))
 			},
 			Target::Window(id) => {
@@ -380,7 +477,8 @@ impl Backend for WaylandBackend {
 				})?;
 				let (x, y, width, height) = crop.pixels;
 				let cropped = image::imageops::crop_imm(image, x, y, width, height).to_image();
-				let frame = FrameGeometry::for_window_part(&entry.window, crop.part, width, height);
+				let mut frame = FrameGeometry::for_window_part(&entry.window, crop.part, width, height);
+				frame.source_acquired = acquired;
 				Ok((cropped, frame))
 			},
 		}
@@ -555,6 +653,7 @@ mod tests {
 		WaylandBackend {
 			display:           DisplaySelector::All,
 			pipewire:          Err("libpipewire-0.3.so.0 could not be loaded (not installed)"),
+			shares:            capture::share::Shares::PerCapture,
 			ax:                None,
 			ax_error:          None,
 			input:             None,
@@ -858,6 +957,16 @@ mod tests {
 		let displays = backend.displays().unwrap();
 		assert_eq!(displays.len(), 1);
 		assert_eq!((displays[0].width, displays[0].height), (1920, 1080));
+	}
+
+	#[test]
+	fn display_count_is_unknown_until_the_first_capture() {
+		let mut backend = backend_without_services();
+		assert_eq!(backend.capabilities().display_count, None);
+		backend
+			.displays
+			.push(PortalGeometry::new(None, None, 1920, 1080).display(0, &[]));
+		assert_eq!(backend.capabilities().display_count, Some(1));
 	}
 
 	#[test]

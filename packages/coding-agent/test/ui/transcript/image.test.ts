@@ -42,12 +42,14 @@ const caps: TerminalCapabilities = {
 	background: null,
 	dark: true,
 	cell: { w: 10, h: 20 },
+	cellAspect: null,
 	multiplexer: null,
 	textSizing: false,
 	tsp: false,
 	emoji: CONSERVATIVE_EMOJI,
 	styledUnderlines: false,
 	italics: true,
+	glyphs: false,
 };
 
 const cleanups: Array<() => void> = [];
@@ -232,7 +234,7 @@ test("replays old device-dispatched write images in Kitty and on the native tran
 		await images.whenEncoded();
 		const rows = paintNode(env, block.node, 80).rows;
 		expect(rows.join("")).toContain("\x1b_Ga=p");
-		expect(images.takeSequences()).toContain("\x1b_Ga=t");
+		expect(images.takeSequences("main", rows).uploads).toContain("\x1b_Ga=t");
 		const native = describeTree(block.node, env) as { c: { k: string; p: { blob: string } }[] };
 		const blob = native.c.find(child => child.k === "image")?.p.blob;
 		if (!blob) throw new Error("expected a result image");
@@ -242,8 +244,9 @@ test("replays old device-dispatched write images in Kitty and on the native tran
 		expect(getBlob(blob)).toBeUndefined();
 		const replayed = mount();
 		expect(describeTree(replayed.node, env)).toEqual(native);
-		expect(paintNode(env, replayed.node, 80).rows.join("")).toContain("\x1b_Ga=p");
-		expect(images.takeSequences()).toBe("");
+		const replayedRows = paintNode(env, replayed.node, 80).rows;
+		expect(replayedRows.join("")).toContain("\x1b_Ga=p");
+		expect(images.takeSequences("main", replayedRows).uploads).toBe("");
 	} finally {
 		transcript.clear();
 	}

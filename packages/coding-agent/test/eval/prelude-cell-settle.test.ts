@@ -49,7 +49,7 @@ function evalSession(preludes: SettlingPrelude[], id: string): ToolSession {
 		hasUI: false,
 		getSessionFile: () => null,
 		getSessionSpawns: () => null,
-		settings: Settings.isolated({ "async.enabled": false }),
+		settings: Settings.isolated(),
 		getEvalSessionId: () => id,
 		getEvalPreludes: () => preludes,
 	};

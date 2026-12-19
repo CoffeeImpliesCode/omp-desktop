@@ -129,25 +129,29 @@ describe("EventController mixed assistant text/tool rendering", () => {
 		}
 	});
 
-	it("does not retain an ended turn's tool cards after the transcript discards them", async () => {
-		const { controller, ctx, startTool, endTool } = createFixture();
-		const call = toolCall("discarded-prior-turn", "contract_probe", {});
-		async function endAndDetach(): Promise<WeakRef<object>> {
-			await startTool(call);
-			await endTool(call, "Completed result");
-			await emit(controller, "agent_end", { messages: [] });
-			const entry = entries(ctx).find(entry => entry?.kind === "tool");
-			if (entry?.kind !== "tool") throw new Error("expected the completed tool card");
-			ctx.shell.transcript.clear();
-			return new WeakRef(entry.tool);
-		}
-		try {
-			const card = await endAndDetach();
-			expect(await collected(card, COLLECT_DEADLINE_MS)).toBe(true);
-		} finally {
-			controller.dispose();
-		}
-	}, COLLECT_DEADLINE_MS + 5_000);
+	it(
+		"does not retain an ended turn's tool cards after the transcript discards them",
+		async () => {
+			const { controller, ctx, startTool, endTool } = createFixture();
+			const call = toolCall("discarded-prior-turn", "contract_probe", {});
+			async function endAndDetach(): Promise<WeakRef<object>> {
+				await startTool(call);
+				await endTool(call, "Completed result");
+				await emit(controller, "agent_end", { messages: [] });
+				const entry = entries(ctx).find(entry => entry?.kind === "tool");
+				if (entry?.kind !== "tool") throw new Error("expected the completed tool card");
+				ctx.shell.transcript.clear();
+				return new WeakRef(entry.tool);
+			}
+			try {
+				const card = await endAndDetach();
+				expect(await collected(card, COLLECT_DEADLINE_MS)).toBe(true);
+			} finally {
+				controller.dispose();
+			}
+		},
+		COLLECT_DEADLINE_MS + 5_000,
+	);
 
 	it("renders assistant text segments in order around two tool results from one mixed message", async () => {
 		const f = createFixture();

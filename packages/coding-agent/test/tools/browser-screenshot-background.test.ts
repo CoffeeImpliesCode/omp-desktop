@@ -39,7 +39,7 @@ async function repaintAndCapture(name: string, color: string): Promise<[number, 
 		timeoutMs: 15_000,
 		session,
 	});
-	const { pixels } = decodePng(await fs.readFile(result.returnValue as string));
+	const { pixels } = await decodePng(await fs.readFile(result.returnValue as string));
 	return [pixels[0], pixels[1], pixels[2]];
 }
 
@@ -138,7 +138,7 @@ describe.skipIf(!CHROMIUM_AVAILABLE)("browser screenshots of background tabs", (
 			});
 			const dest = result.returnValue as string;
 			cleanups.push(() => fs.rm(dest, { force: true }));
-			const image = decodePng(await fs.readFile(dest));
+			const image = await decodePng(await fs.readFile(dest));
 			if (scope === "selector") {
 				expect([image.width, image.height]).toEqual([80, 60]);
 				expect([...image.pixels.subarray(0, 3)]).toEqual([255, 0, 0]);
@@ -188,7 +188,7 @@ describe.skipIf(!CHROMIUM_AVAILABLE)("browser screenshots of background tabs", (
 		cleanups.push(() => fs.rm(difference.diffPath, { force: true }));
 		expect(difference.changed).toBe(true);
 		expect(difference.pixelChangeRatio).toBe(1);
-		expect(decodePng(await fs.readFile(difference.diffPath)).width).toBeGreaterThan(0);
+		expect((await decodePng(await fs.readFile(difference.diffPath))).width).toBeGreaterThan(0);
 		expect(await visibility(userPage)).toBe("visible");
 
 		const tracked = await runInTab(name, {
@@ -206,7 +206,7 @@ describe.skipIf(!CHROMIUM_AVAILABLE)("browser screenshots of background tabs", (
 		cleanups.push(() => fs.rm(changedPath, { force: true }));
 		expect(captures.changed).toMatchObject({ changed: true, revision: 2, pixelChangeRatio: 1 });
 		expect(captures.unchanged).toEqual({ changed: false, revision: 2, pixelChangeRatio: 0 });
-		const image = decodePng(await fs.readFile(changedPath));
+		const image = await decodePng(await fs.readFile(changedPath));
 		expect([...image.pixels.subarray(0, 3)]).toEqual([255, 0, 0]);
 		expect(await visibility(userPage)).toBe("visible");
 	}, 45_000);

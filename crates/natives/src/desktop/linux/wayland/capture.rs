@@ -1,3 +1,6 @@
+mod pinned;
+pub(super) mod share;
+
 use std::{
 	cell::Cell,
 	ffi::{CStr, c_char, c_int, c_void},
@@ -49,17 +52,23 @@ struct MonitorStream {
 }
 
 struct ScreenCastSession {
-	session: Session<Screencast>,
+	session: std::sync::Arc<Session<Screencast>>,
 	streams: Vec<MonitorStream>,
 	remote:  OwnedFd,
+	pin:     Option<pinned::Pin>,
 }
 
-impl ScreenCastSession {
-	fn close(self, runtime: &tokio::runtime::Runtime) {
-		let _ = runtime.block_on(async {
-			tokio::time::timeout(crate::desktop::CLOSE_TIMEOUT, self.session.close()).await
-		});
-	}
+fn close_session(runtime: &tokio::runtime::Runtime, session: &Session<Screencast>) {
+	let _ = runtime.block_on(async {
+		tokio::time::timeout(crate::desktop::CLOSE_TIMEOUT, session.close()).await
+	});
+}
+
+struct CapturedFrame {
+	received: Option<Instant>,
+	image:    Option<RgbaImage>,
+	width:    u32,
+	height:   u32,
 }
 
 async fn portal_request<T>(request: impl Future<Output = Result<T, String>>) -> CoreResult<T> {
@@ -87,7 +96,7 @@ fn picker_request<'a, T: 'a>(
 	}
 }
 
-async fn open_screencast() -> CoreResult<ScreenCastSession> {
+async fn open_screencast(retained: bool) -> CoreResult<ScreenCastSession> {
 	let portal = portal_request(async {
 		Screencast::new()
 			.await
@@ -101,7 +110,11 @@ async fn open_screencast() -> CoreResult<ScreenCastSession> {
 			.map_err(|err| format!("ScreenCast CreateSession: {err}"))
 	})
 	.await?;
+	let session = std::sync::Arc::new(session);
 	let opened = async {
+		let mut pin = retained
+			.then(|| pinned::Pin::watch(std::sync::Arc::clone(&session)))
+			.flatten();
 		let restore_token = read_token(SCREENCAST_TOKEN);
 		picker_request(async {
 			portal
@@ -118,6 +131,12 @@ async fn open_screencast() -> CoreResult<ScreenCastSession> {
 				.map_err(|err| format!("ScreenCast SelectSources: {err}"))
 		})
 		.await?;
+		// Only a listener registered before Start can attest that this source
+		// was not revoked. Do not postpone the ordinary snapshot/picker to
+		// obtain optional strict continuity metadata.
+		if pin.as_ref().is_some_and(|p| p.generation().is_none()) {
+			pin = None;
+		}
 		let response = picker_request(async {
 			portal
 				.start(&session, None, StartCastOptions::default())
@@ -128,18 +147,27 @@ async fn open_screencast() -> CoreResult<ScreenCastSession> {
 		.response()
 		.map_err(|err| DesktopError::capture_failed(format!("ScreenCast permission: {err}")))?;
 		store_token(SCREENCAST_TOKEN, response.restore_token());
-		let streams = response
-			.streams()
+		let granted = response.streams();
+		let first = granted
+			.first()
+			.ok_or_else(|| DesktopError::capture_failed("ScreenCast returned no monitor stream"))?;
+		if !pinned::identified_monitor(
+			granted.len(),
+			first.source_type(),
+			first.pipe_wire_node_id(),
+			first.position(),
+			first.size(),
+		) {
+			pin = None;
+		}
+		let streams = granted
 			.iter()
 			.map(|stream| MonitorStream {
 				node:     stream.pipe_wire_node_id(),
 				position: stream.position(),
 				size:     stream.size(),
 			})
-			.collect::<Vec<_>>();
-		if streams.is_empty() {
-			return Err(DesktopError::capture_failed("ScreenCast returned no monitor stream"));
-		}
+			.collect();
 		let remote = portal_request(async {
 			portal
 				.open_pipe_wire_remote(&session, OpenPipeWireRemoteOptions::default())
@@ -147,11 +175,11 @@ async fn open_screencast() -> CoreResult<ScreenCastSession> {
 				.map_err(|err| format!("ScreenCast OpenPipeWireRemote: {err}"))
 		})
 		.await?;
-		Ok((streams, remote))
+		Ok::<_, DesktopError>((streams, remote, pin))
 	}
 	.await;
 	match opened {
-		Ok((streams, remote)) => Ok(ScreenCastSession { session, streams, remote }),
+		Ok((streams, remote, pin)) => Ok(ScreenCastSession { session, streams, remote, pin }),
 		Err(error) => {
 			let _ = tokio::time::timeout(crate::desktop::CLOSE_TIMEOUT, session.close()).await;
 			Err(error)
@@ -182,7 +210,11 @@ impl PixelLayout {
 	}
 }
 
-fn rgba_from_buffer(format: &VideoFormat, chunk: SpaChunk, source: &[u8]) -> Result<RgbaImage, String> {
+fn rgba_from_buffer(
+	format: &VideoFormat,
+	chunk: SpaChunk,
+	source: &[u8],
+) -> Result<RgbaImage, String> {
 	let offset = chunk.offset as usize;
 	let bytes = chunk.size as usize;
 	let stride = chunk.stride;
@@ -255,12 +287,6 @@ fn rgba_from_rows(format: &VideoFormat, rows: &[u8], stride: usize) -> Result<Rg
 		.ok_or_else(|| "failed to construct PipeWire RGBA frame".to_string())
 }
 
-struct GrabbedFrame {
-	width:  u32,
-	height: u32,
-	image:  Option<RgbaImage>,
-}
-
 /// Validate the negotiated size and aggregate budget before touching pixels.
 /// Metadata never calls `read_pixels`, including on unmapped buffers.
 fn acquire_frame(
@@ -268,7 +294,7 @@ fn acquire_frame(
 	pixels: bool,
 	retained_pixels: &Cell<u64>,
 	read_pixels: impl FnOnce() -> Result<RgbaImage, String>,
-) -> Result<GrabbedFrame, String> {
+) -> Result<CapturedFrame, String> {
 	let VideoFormat { width, height, .. } = *format;
 	if width == 0 || height == 0 {
 		return Err("PipeWire negotiated an empty frame".to_string());
@@ -282,7 +308,7 @@ fn acquire_frame(
 		.ok_or_else(|| "PipeWire frames exceed the desktop pixel limit".to_string())?;
 	let image = if pixels { Some(read_pixels()?) } else { None };
 	retained_pixels.set(total);
-	Ok(GrabbedFrame { width, height, image })
+	Ok(CapturedFrame { received: None, width, height, image })
 }
 
 /// Pixel layouts a capture stream accepts.
@@ -311,13 +337,13 @@ struct Listener {
 	node:            u32,
 	pixels:          bool,
 	format:          Option<VideoFormat>,
-	frame:           Option<Result<GrabbedFrame, String>>,
+	frame:           Option<Result<CapturedFrame, String>>,
 	pending:         Rc<Cell<usize>>,
 	retained_pixels: Rc<Cell<u64>>,
 }
 
 impl Listener {
-	fn finish(&mut self, frame: Result<GrabbedFrame, String>) {
+	fn finish(&mut self, frame: Result<CapturedFrame, String>) {
 		if self.frame.is_none() {
 			self.frame = Some(frame);
 			self.pending.set(self.pending.get() - 1);
@@ -372,6 +398,7 @@ unsafe extern "C" fn on_process(data: *mut c_void) {
 	if buffer.is_null() {
 		return;
 	}
+	let received = listener.pixels.then(Instant::now);
 	let format = listener
 		.format
 		.unwrap_or(VideoFormat { format: 0, width: 0, height: 0 });
@@ -384,36 +411,53 @@ unsafe extern "C" fn on_process(data: *mut c_void) {
 			.with_memory(|bytes| rgba_from_buffer(&format, plane.chunk, bytes))
 			.unwrap_or_else(|| Err("PipeWire frame buffer is not memory-mapped readable".to_string()))
 	});
-	listener.finish(frame);
+	listener.finish(frame.map(|mut frame| {
+		frame.received = received;
+		frame
+	}));
 	// SAFETY: `buffer` was dequeued from this stream and is no longer read.
 	unsafe { (pw.pw_stream_queue_buffer)(listener.stream, buffer) };
 }
 
-/// The stream is destroyed before its hook and listener allocations are freed.
-struct CaptureStream {
-	stream:   *mut pipewire::Stream,
-	hook:     Box<SpaHook>,
-	listener: Box<Listener>,
+/// A stream listener and the callback table that reads it.
+trait StreamListener {
+	fn events() -> &'static StreamEvents;
 }
 
-impl Drop for CaptureStream {
-	fn drop(&mut self) {
-		// SAFETY: this stream is live and uniquely owned. Destruction unlinks
-		// the hook, after which no callback can reach the listener.
-		unsafe { (self.listener.pw.pw_stream_destroy)(self.stream) };
+impl StreamListener for Listener {
+	fn events() -> &'static StreamEvents {
+		&STREAM_EVENTS
 	}
 }
 
-/// One connection carries every authorized stream, and outlives them all.
-struct Connection {
-	pw:        &'static PipeWire,
-	main_loop: *mut pipewire::MainLoop,
-	context:   *mut pipewire::Context,
-	core:      *mut pipewire::Core,
-	streams:   Vec<CaptureStream>,
+/// Destroy the stream before freeing its hook and listener.
+struct CaptureStream<L> {
+	pw:       &'static PipeWire,
+	stream:   *mut pipewire::Stream,
+	hook:     Box<SpaHook>,
+	listener: Box<L>,
 }
 
-impl Drop for Connection {
+impl<L> Drop for CaptureStream<L> {
+	fn drop(&mut self) {
+		// SAFETY: this stream is live and uniquely owned. Destruction unlinks
+		// the hook, after which no callback can reach the listener.
+		unsafe { (self.pw.pw_stream_destroy)(self.stream) };
+	}
+}
+
+/// One connection carries every authorized stream and outlives them all.
+struct Connection<L> {
+	pw:        &'static PipeWire,
+	main_loop: *mut pipewire::MainLoop,
+	/// The main loop's loop, which the stream's callbacks run in.
+	pw_loop:   *mut pipewire::Loop,
+	context:   *mut pipewire::Context,
+	core:      *mut pipewire::Core,
+	streams:   Vec<CaptureStream<L>>,
+}
+
+impl<L> Drop for Connection<L> {
 	fn drop(&mut self) {
 		self.streams.clear();
 		// SAFETY: each pointer is null or an object this connection created
@@ -430,57 +474,52 @@ impl Drop for Connection {
 	}
 }
 
-/// Grab every node over one remote, or the default daemon for native casts.
-/// Missing/error streams fail the whole capture; cancellation and the deadline
-/// are checked at most one loop iteration (10 ms) apart.
-fn grab_pipewire_frames(
-	pw: &'static PipeWire,
-	nodes: &[u32],
-	remote: Option<OwnedFd>,
-	formats: Formats,
-	pixels: bool,
-) -> Result<Vec<GrabbedFrame>, String> {
-	if nodes.is_empty() {
-		return Err("PipeWire capture needs at least one node".to_string());
-	}
-	control::check().map_err(|error| error.to_string())?;
-	let failed = |object: &str| format!("PipeWire {object}: creation failed");
-	// SAFETY: pw_main_loop_new accepts null properties.
-	let main_loop = unsafe { (pw.pw_main_loop_new)(ptr::null()) };
-	if main_loop.is_null() {
-		return Err(failed("main loop"));
-	}
-	let mut connection = Connection {
-		pw,
-		main_loop,
-		context: ptr::null_mut(),
-		core: ptr::null_mut(),
-		streams: Vec::with_capacity(nodes.len()),
-	};
-	// SAFETY: `main_loop` is live.
-	let pw_loop = unsafe { (pw.pw_main_loop_get_loop)(main_loop) };
-	// SAFETY: `pw_loop` is live; null properties are accepted.
-	connection.context = unsafe { (pw.pw_context_new)(pw_loop, ptr::null_mut(), 0) };
-	if connection.context.is_null() {
-		return Err(failed("context"));
-	}
-	// SAFETY: the context is live. connect_fd takes ownership of the fd,
-	// closing it on disconnect or failure; connect uses the default daemon.
-	connection.core = unsafe {
-		match remote {
-			Some(fd) => {
-				(pw.pw_context_connect_fd)(connection.context, fd.into_raw_fd(), ptr::null_mut(), 0)
-			},
-			None => (pw.pw_context_connect)(connection.context, ptr::null_mut(), 0),
+impl<L: StreamListener> Connection<L> {
+	fn open(pw: &'static PipeWire, remote: Option<OwnedFd>, count: usize) -> Result<Self, String> {
+		let failed = |object: &str| format!("PipeWire {object}: creation failed");
+		// SAFETY: pw_main_loop_new accepts null properties.
+		let main_loop = unsafe { (pw.pw_main_loop_new)(ptr::null()) };
+		if main_loop.is_null() {
+			return Err(failed("main loop"));
 		}
-	};
-	if connection.core.is_null() {
-		return Err(failed("remote"));
+		let mut connection = Self {
+			pw,
+			main_loop,
+			// SAFETY: `main_loop` is live.
+			pw_loop: unsafe { (pw.pw_main_loop_get_loop)(main_loop) },
+			context: ptr::null_mut(),
+			core: ptr::null_mut(),
+			streams: Vec::with_capacity(count),
+		};
+		// SAFETY: `pw_loop` is live; null properties are accepted.
+		connection.context = unsafe { (pw.pw_context_new)(connection.pw_loop, ptr::null_mut(), 0) };
+		if connection.context.is_null() {
+			return Err(failed("context"));
+		}
+		// SAFETY: the context is live. connect_fd takes ownership of the fd,
+		// closing it on disconnect or failure; connect uses the default daemon.
+		connection.core = unsafe {
+			match remote {
+				Some(fd) => {
+					(pw.pw_context_connect_fd)(connection.context, fd.into_raw_fd(), ptr::null_mut(), 0)
+				},
+				None => (pw.pw_context_connect)(connection.context, ptr::null_mut(), 0),
+			}
+		};
+		if connection.core.is_null() {
+			return Err(failed("remote"));
+		}
+		Ok(connection)
 	}
-	let format = pipewire::enum_format(formats.offered());
-	let pending = Rc::new(Cell::new(nodes.len()));
-	let retained_pixels = Rc::new(Cell::new(0));
-	for &node in nodes {
+
+	fn attach(
+		&mut self,
+		node: u32,
+		flags: u32,
+		format: &[u32],
+		listener: impl FnOnce(*mut pipewire::Stream) -> L,
+	) -> Result<(), String> {
+		let pw = self.pw;
 		let items = [
 			pipewire::SpaDictItem { key: c"media.type".as_ptr(), value: c"Video".as_ptr() },
 			pipewire::SpaDictItem { key: c"media.category".as_ptr(), value: c"Capture".as_ptr() },
@@ -492,49 +531,33 @@ fn grab_pipewire_frames(
 		// the stream takes ownership of the new properties.
 		let stream = unsafe {
 			let properties = (pw.pw_properties_new_dict)(&raw const dict);
-			(pw.pw_stream_new)(connection.core, c"omp-computer-capture".as_ptr(), properties)
+			(pw.pw_stream_new)(self.core, c"omp-computer-capture".as_ptr(), properties)
 		};
 		if stream.is_null() {
-			return Err(failed("stream"));
+			return Err(format!("PipeWire stream {node}: creation failed"));
 		}
-		connection.streams.push(CaptureStream {
+		let mut attached = CaptureStream {
+			pw,
 			stream,
 			hook: Box::new(SpaHook::new()),
-			listener: Box::new(Listener {
-				pw,
-				stream,
-				node,
-				pixels,
-				format: None,
-				frame: None,
-				pending: Rc::clone(&pending),
-				retained_pixels: Rc::clone(&retained_pixels),
-			}),
-		});
-		let attached = connection
-			.streams
-			.last_mut()
-			.expect("the stream was just inserted");
+			listener: Box::new(listener(stream)),
+		};
 		let mut params = [format.as_ptr().cast::<SpaPod>()];
-		// SAFETY: the stream, stable hook and listener allocations outlive
-		// registration; the event table is static; connect copies the POD.
+		// SAFETY: the hook and listener stay allocated until after the stream
+		// is destroyed; the static event table reads `data` as `L`. Connect
+		// copies the format POD before it returns.
 		let connected = unsafe {
 			(pw.pw_stream_add_listener)(
 				stream,
 				&raw mut *attached.hook,
-				&raw const STREAM_EVENTS,
+				L::events(),
 				(&raw mut *attached.listener).cast(),
 			);
 			(pw.pw_stream_connect)(
 				stream,
 				pipewire::SPA_DIRECTION_INPUT,
 				node,
-				pipewire::PW_STREAM_FLAG_AUTOCONNECT
-					| if pixels {
-						pipewire::PW_STREAM_FLAG_MAP_BUFFERS
-					} else {
-						0
-					},
+				flags,
 				params.as_mut_ptr(),
 				params.len() as u32,
 			)
@@ -545,6 +568,42 @@ fn grab_pipewire_frames(
 				io::Error::from_raw_os_error(-connected)
 			));
 		}
+		self.streams.push(attached);
+		Ok(())
+	}
+}
+
+/// Grab every node over one remote, or the default daemon for native casts.
+/// Check cancellation and the deadline between loop iterations.
+fn grab_pipewire_frames(
+	pw: &'static PipeWire,
+	nodes: &[u32],
+	remote: Option<OwnedFd>,
+	formats: Formats,
+	pixels: bool,
+) -> Result<Vec<CapturedFrame>, String> {
+	control::check().map_err(|error| error.to_string())?;
+	let mut connection = Connection::open(pw, remote, nodes.len())?;
+	let format = pipewire::enum_format(formats.offered());
+	let pending = Rc::new(Cell::new(nodes.len()));
+	let retained_pixels = Rc::new(Cell::new(0));
+	let flags = pipewire::PW_STREAM_FLAG_AUTOCONNECT
+		| if pixels {
+			pipewire::PW_STREAM_FLAG_MAP_BUFFERS
+		} else {
+			0
+		};
+	for &node in nodes {
+		connection.attach(node, flags, &format, |stream| Listener {
+			pw,
+			stream,
+			node,
+			pixels,
+			format: None,
+			frame: None,
+			pending: Rc::clone(&pending),
+			retained_pixels: Rc::clone(&retained_pixels),
+		})?;
 	}
 	let deadline = Instant::now() + CAPTURE_TIMEOUT;
 	loop {
@@ -561,7 +620,7 @@ fn grab_pipewire_frames(
 			));
 		}
 		// SAFETY: the loop belongs to this thread's live connection.
-		if unsafe { pipewire::iterate(pw_loop, Duration::from_millis(10)) } < 0 {
+		if unsafe { pipewire::iterate(connection.pw_loop, Duration::from_millis(10)) } < 0 {
 			return Err("PipeWire loop failed before producing every frame".to_string());
 		}
 	}
@@ -569,15 +628,14 @@ fn grab_pipewire_frames(
 		connection
 			.streams
 			.iter_mut()
-			.map(|stream| stream.listener.frame.take())
-			.collect(),
+			.map(|stream| stream.listener.frame.take()),
 	)
 }
 
 /// Preserve all-authorized-stream semantics, including missing/error outcomes.
 fn collect_frames(
-	frames: Vec<Option<Result<GrabbedFrame, String>>>,
-) -> Result<Vec<GrabbedFrame>, String> {
+	frames: impl IntoIterator<Item = Option<Result<CapturedFrame, String>>>,
+) -> Result<Vec<CapturedFrame>, String> {
 	frames
 		.into_iter()
 		.map(|frame| {
@@ -600,21 +658,6 @@ pub(super) fn grab_pipewire_frame(
 		.ok_or_else(|| "PipeWire capture produced no pixel frame".to_string())
 }
 
-/// Capture every monitor the user authorized, closing the session afterwards.
-pub(super) fn capture(pw: pipewire::Loaded) -> CoreResult<Vec<(RgbaImage, super::PortalGeometry)>> {
-	acquire_portal_streams(pw, true).and_then(|frames| {
-		frames
-			.into_iter()
-			.map(|(frame, geometry)| {
-				let image = frame.image.ok_or_else(|| {
-					DesktopError::capture_failed("PipeWire capture produced no pixel frame")
-				})?;
-				Ok((image, geometry))
-			})
-			.collect()
-	})
-}
-
 /// Refuse a missing runtime library before starting any consent/session work.
 pub(super) fn require_pipewire(pw: pipewire::Loaded) -> CoreResult<&'static PipeWire> {
 	control::check()?;
@@ -625,25 +668,17 @@ pub(super) fn require_pipewire(pw: pipewire::Loaded) -> CoreResult<&'static Pipe
 	})
 }
 
-fn acquire_portal_streams(
-	pw: pipewire::Loaded,
-	pixels: bool,
-) -> CoreResult<Vec<(GrabbedFrame, super::PortalGeometry)>> {
+type MonitorFrame = (CapturedFrame, super::PortalGeometry);
+
+fn acquire_portal_streams(pw: pipewire::Loaded, pixels: bool) -> CoreResult<Vec<MonitorFrame>> {
 	let pw = require_pipewire(pw)?;
 	let runtime = super::portal::portal_runtime()?;
-	let session = runtime.block_on(open_screencast())?;
-	let outcome = capture_streams(pw, runtime, session, pixels);
-	control::check()?;
-	outcome.map_err(|err| DesktopError::capture_failed(format!("wayland screencast failed: {err}")))
+	let session = runtime.block_on(open_screencast(false))?;
+	capture_streams(pw, runtime, session, pixels)
 }
 
-/// Refuse a multi-monitor capture whose streams cannot be placed.
-///
-/// Every authorized stream has to carry its own logical position: a stream
-/// without one falls back to the compositor origin, so two monitors would land
-/// on the same spot and the caller would composite one monitor's pixels over
-/// the other. A single stream keeps the scale-one fallback instead, because
-/// there is nothing to confuse it with.
+/// Multiple monitors need logical bounds; a single stream may use the origin
+/// and native-pixel fallback.
 fn placeable_monitors(streams: &[MonitorStream]) -> Result<(), String> {
 	if streams.len() < 2 {
 		return Ok(());
@@ -666,47 +701,30 @@ fn placeable_monitors(streams: &[MonitorStream]) -> Result<(), String> {
 	Ok(())
 }
 
-/// Pair each authorized stream with its frame, then close the session on every
-/// outcome. The session outlives the grab because dropping it first would take
-/// the `PipeWire` remote with it.
+/// Read every authorized stream on its original grant, then close the
+/// session on both success and failure.
 fn capture_streams(
 	pw: &'static PipeWire,
 	runtime: &tokio::runtime::Runtime,
-	session: ScreenCastSession,
+	cast: ScreenCastSession,
 	pixels: bool,
-) -> Result<Vec<(GrabbedFrame, super::PortalGeometry)>, String> {
-	let outcome = placeable_monitors(&session.streams)
-		.and_then(|()| grab_granted_streams(pw, &session, pixels));
-	session.close(runtime);
-	outcome
-}
-
-/// Read one frame per authorized stream and keep each monitor's logical
-/// position and size next to it.
-fn grab_granted_streams(
-	pw: &'static PipeWire,
-	session: &ScreenCastSession,
-	pixels: bool,
-) -> Result<Vec<(GrabbedFrame, super::PortalGeometry)>, String> {
-	// A duplicate keeps the session's own handle alive, so the session can
-	// still be closed after PipeWire took its descriptor.
-	let remote = session
-		.remote
-		.try_clone()
-		.map_err(|err| format!("ScreenCast PipeWire remote: {err}"))?;
-	let nodes = session
-		.streams
-		.iter()
-		.map(|stream| stream.node)
-		.collect::<Vec<_>>();
-	let frames = grab_pipewire_frames(pw, &nodes, Some(remote), Formats::Any, pixels)?;
-	pair_granted_streams(&session.streams, frames)
+) -> CoreResult<Vec<MonitorFrame>> {
+	let ScreenCastSession { streams, remote, session, .. } = cast;
+	let result = (|| {
+		placeable_monitors(&streams)?;
+		let nodes = streams.iter().map(|stream| stream.node).collect::<Vec<_>>();
+		let frames = grab_pipewire_frames(pw, &nodes, Some(remote), Formats::Any, pixels)?;
+		pair_granted_streams(&streams, frames)
+	})();
+	close_session(runtime, &session);
+	control::check()?;
+	result.map_err(|err| DesktopError::capture_failed(format!("wayland screencast failed: {err}")))
 }
 
 fn pair_granted_streams(
 	streams: &[MonitorStream],
-	frames: Vec<GrabbedFrame>,
-) -> Result<Vec<(GrabbedFrame, super::PortalGeometry)>, String> {
+	frames: Vec<CapturedFrame>,
+) -> Result<Vec<MonitorFrame>, String> {
 	placeable_monitors(streams)?;
 	if frames.len() != streams.len() {
 		return Err("PipeWire did not return every authorized monitor".to_string());
@@ -722,7 +740,35 @@ fn pair_granted_streams(
 		.collect())
 }
 
-pub(super) fn geometry(pw: pipewire::Loaded) -> CoreResult<Vec<super::PortalGeometry>> {
+pub(super) struct PortalCapture {
+	pub(super) frames:   Vec<(RgbaImage, super::PortalGeometry)>,
+	pub(super) received: Option<Instant>,
+}
+
+impl PortalCapture {
+	fn from_frames(frames: impl IntoIterator<Item = MonitorFrame>) -> CoreResult<Self> {
+		let mut received = None;
+		let frames = frames
+			.into_iter()
+			.map(|(frame, geometry)| {
+				if let Some(time) = frame.received {
+					received = Some(received.map_or(time, |old: Instant| old.min(time)));
+				}
+				let image = frame
+					.image
+					.ok_or_else(|| DesktopError::internal("PipeWire capture omitted pixels"))?;
+				Ok((image, geometry))
+			})
+			.collect::<CoreResult<_>>()?;
+		Ok(Self { frames, received })
+	}
+}
+
+fn capture(pw: pipewire::Loaded) -> CoreResult<PortalCapture> {
+	PortalCapture::from_frames(acquire_portal_streams(pw, true)?)
+}
+
+fn geometry(pw: pipewire::Loaded) -> CoreResult<Vec<super::PortalGeometry>> {
 	acquire_portal_streams(pw, false)
 		.map(|frames| frames.into_iter().map(|(_, geometry)| geometry).collect())
 }
@@ -818,11 +864,9 @@ mod tests {
 				})
 				.collect::<Vec<_>>()
 		};
-		let frames = pair_granted_streams(
-			&streams,
-			collect_frames(metadata().into_iter().map(Some).collect()).unwrap(),
-		)
-		.unwrap();
+		let frames =
+			pair_granted_streams(&streams, collect_frames(metadata().into_iter().map(Some)).unwrap())
+				.unwrap();
 		let geometries = frames
 			.into_iter()
 			.map(|(_, geometry)| geometry)

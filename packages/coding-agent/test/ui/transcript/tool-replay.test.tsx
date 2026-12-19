@@ -39,7 +39,9 @@ describe("transcript replay after clear", () => {
 						? legacyPresenter(
 								{
 									renderCall: () => ({ render: () => ["REPLAY_COMMAND"] }),
-									renderResult: () => ({ render: (width: number) => content.map(block => block.text.slice(0, width)) }),
+									renderResult: () => ({
+										render: (width: number) => content.map(block => block.text.slice(0, width)),
+									}),
 								},
 								defaultPresenter,
 							)
@@ -68,7 +70,7 @@ describe("transcript replay after clear", () => {
 		});
 	}
 
-	it("keeps the task snapshot's retry countdown and native age across a rebuild", () => {
+	it("keeps a live task snapshot's retry countdown and native age across a rebuild", () => {
 		const transcript = new Transcript();
 		let now = 100_000;
 		const call = new ToolCall({ id: "task", name: "task", args: {}, now: () => now });
@@ -105,7 +107,7 @@ describe("transcript replay after clear", () => {
 					],
 				},
 			},
-			false,
+			true,
 		);
 		try {
 			const original = mount(transcript, call);
@@ -135,9 +137,9 @@ describe("transcript replay after clear", () => {
 		const message = signal(assistant("Initial reply"));
 		const finalized = signal(false);
 		const append = () => {
-			const reply = transcript.append(
-				() => <AssistantMessageBlock model={{ message, finalized, transient: () => !finalized() }} />,
-			);
+			const reply = transcript.append(() => (
+				<AssistantMessageBlock model={{ message, finalized, transient: () => !finalized() }} />
+			));
 			return [reply, mount(transcript, call)];
 		};
 		const rows = (blocks: readonly TranscriptBlock[], width: number) =>
@@ -170,41 +172,45 @@ describe("transcript replay after clear", () => {
 		}
 	});
 
-	it("disposes shown and staged blocks and releases the insertion anchor", async () => {
-		const transcript = new Transcript();
-		const disposed: string[] = [];
-		function build(text: string) {
-			return transcript.append(
-				() => {
-					onCleanup(() => disposed.push(text));
-					return <text text={text} />;
-				},
-				{ compact: () => true },
-			);
-		}
-		function clear(): WeakRef<object> {
-			const anchor = build("anchor");
-			build("compact sibling");
-			const [wrapper] = transcript.nativeNodes();
-			transcript.setInsertionPoint(anchor);
-			transcript.stage();
-			build("staged");
+	it(
+		"disposes shown and staged blocks and releases the insertion anchor",
+		async () => {
+			const transcript = new Transcript();
+			const disposed: string[] = [];
+			function build(text: string) {
+				return transcript.append(
+					() => {
+						onCleanup(() => disposed.push(text));
+						return <text text={text} />;
+					},
+					{ compact: () => true },
+				);
+			}
+			function clear(): WeakRef<object> {
+				const anchor = build("anchor");
+				build("compact sibling");
+				const [wrapper] = transcript.nativeNodes();
+				transcript.setInsertionPoint(anchor);
+				transcript.stage();
+				build("staged");
+				transcript.clear();
+				expect(wrapper?.disposed).toBe(true);
+				return new WeakRef(anchor);
+			}
+			const anchor = clear();
+			expect(disposed).toEqual(["staged", "anchor", "compact sibling"]);
+			expect(await collected(anchor, COLLECT_DEADLINE_MS)).toBe(true);
+			expect(transcript.staged).toBe(false);
+			expect(transcript.nodes()).toEqual([]);
+			expect(transcript.nativeNodes()).toEqual([]);
 			transcript.clear();
-			expect(wrapper?.disposed).toBe(true);
-			return new WeakRef(anchor);
-		}
-		const anchor = clear();
-		expect(disposed).toEqual(["staged", "anchor", "compact sibling"]);
-		expect(await collected(anchor, COLLECT_DEADLINE_MS)).toBe(true);
-		expect(transcript.staged).toBe(false);
-		expect(transcript.nodes()).toEqual([]);
-		expect(transcript.nativeNodes()).toEqual([]);
-		transcript.clear();
-		expect(transcript.blocks()).toEqual([]);
-		const next = build("replacement");
-		expect(transcript.blocks()).toEqual([next]);
-		transcript.clear();
-	}, COLLECT_DEADLINE_MS + 5_000);
+			expect(transcript.blocks()).toEqual([]);
+			const next = build("replacement");
+			expect(transcript.blocks()).toEqual([next]);
+			transcript.clear();
+		},
+		COLLECT_DEADLINE_MS + 5_000,
+	);
 
 	it("disposes the remaining transcript when one detached block's cleanup throws", () => {
 		const transcript = new Transcript();

@@ -39,7 +39,6 @@ pkgs.mkShell (
       curl
       fd
       git
-      git-lfs
       imagemagick
       openssh
       ripgrep

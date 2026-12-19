@@ -67,11 +67,23 @@ enum FrameKind {
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct FrameGeometry {
-	width:         u32,
-	height:        u32,
-	regions:       Vec<FrameRegion>,
-	layout:        Vec<DisplayGeometry>,
-	kind:          FrameKind,
+	/// Lives in the transactionally retained full frame, never in a separate
+	/// cache that could survive rollback of a failed or undelivered read.
+	pub(super) observation: Option<std::sync::Arc<super::observation::ObservationId>>,
+	/// Native binding (e.g. a retained `PipeWire` share, X server client
+	/// identity). Reopening a share is not continuity even at identical bounds.
+	pub(crate) source_generation: Option<u64>,
+	/// A retained portal stream identifies its pixels, not their current
+	/// global origin. Such a frame never authorizes global AX or input.
+	pub(crate) source_local_only: bool,
+	/// Timestamp supplied by backends that retain a native buffer across reads.
+	pub(crate) source_acquired: Option<super::observation::Acquisition>,
+	native_size: (u32, u32),
+	width: u32,
+	height: u32,
+	regions: Vec<FrameRegion>,
+	layout: Vec<DisplayGeometry>,
+	kind: FrameKind,
 	/// Whether the pixels depend on the monitor layout. A compositor-rendered
 	/// window frame is the window's own buffer, so a monitor that moves,
 	/// rescales, or leaves the capture grant does not change what its pixels
@@ -107,6 +119,11 @@ impl FrameGeometry {
 			})
 			.collect();
 		Self {
+			observation: None,
+			source_generation: None,
+			source_local_only: false,
+			source_acquired: None,
+			native_size: (width, height),
 			width,
 			height,
 			regions,
@@ -116,9 +133,8 @@ impl FrameGeometry {
 		}
 	}
 
-	/// A capture of the whole `window`. A Linux monitor crop uses
+	/// A capture of the whole `window`. A monitor crop uses
 	/// [`Self::for_window_part`] instead.
-	#[cfg(any(target_os = "macos", target_os = "windows", test))]
 	pub(crate) fn for_window(window: &DesktopWindow, px_width: u32, px_height: u32) -> Self {
 		Self::for_window_part(
 			window,
@@ -138,9 +154,14 @@ impl FrameGeometry {
 		px_height: u32,
 	) -> Self {
 		Self {
-			width:         px_width,
-			height:        px_height,
-			regions:       vec![FrameRegion {
+			observation:       None,
+			source_generation: None,
+			source_local_only: false,
+			source_acquired:   None,
+			native_size:       (px_width, px_height),
+			width:             px_width,
+			height:            px_height,
+			regions:           vec![FrameRegion {
 				id:           window.id.clone(),
 				scale:        f64::from(px_width) / f64::from(width.max(1)),
 				x:            f64::from(x),
@@ -152,14 +173,14 @@ impl FrameGeometry {
 				pixel_width:  f64::from(px_width),
 				pixel_height: f64::from(px_height),
 			}],
-			layout:        Vec::new(),
-			kind:          FrameKind::Window {
+			layout:            Vec::new(),
+			kind:              FrameKind::Window {
 				captured_width:  window.width,
 				captured_height: window.height,
 				offset_x:        x - window.x,
 				offset_y:        y - window.y,
 			},
-			display_bound: true,
+			display_bound:     true,
 		}
 	}
 
@@ -199,12 +220,17 @@ impl FrameGeometry {
 
 	pub(crate) const fn identity_global() -> Self {
 		Self {
-			width:         u32::MAX,
-			height:        u32::MAX,
-			regions:       Vec::new(),
-			layout:        Vec::new(),
-			kind:          FrameKind::Identity,
-			display_bound: true,
+			observation:       None,
+			source_generation: None,
+			source_local_only: false,
+			source_acquired:   None,
+			native_size:       (u32::MAX, u32::MAX),
+			width:             u32::MAX,
+			height:            u32::MAX,
+			regions:           Vec::new(),
+			layout:            Vec::new(),
+			kind:              FrameKind::Identity,
+			display_bound:     true,
 		}
 	}
 
@@ -319,6 +345,94 @@ impl FrameGeometry {
 			)));
 		}
 		Ok(())
+	}
+
+	/// Ignore resampling, but not a moved window, changed clipping or a
+	/// different display. Input authorized by an observation is stricter than
+	/// legacy window-relative input (which follows a moved window).
+	pub(super) fn same_scope(&self, fresh: &Self) -> bool {
+		self.kind == fresh.kind
+			&& self.native_size == fresh.native_size
+			&& self.source_generation == fresh.source_generation
+			&& self.source_local_only == fresh.source_local_only
+			&& self.display_bound == fresh.display_bound
+			&& self.regions.len() == fresh.regions.len()
+			&& self.regions.iter().zip(&fresh.regions).all(|(a, b)| {
+				a.id == b.id
+					&& a.x == b.x
+					&& a.y == b.y
+					&& a.width == b.width
+					&& a.height == b.height
+					&& a.scale == b.scale
+			})
+	}
+
+	/// Compare the source that actually produced pixels, not just the
+	/// caller's target string. An opaque id is not a display selector.
+	pub(super) fn validate_observed_source(
+		&self,
+		target: &super::Target,
+		owner: Option<&DesktopWindow>,
+	) -> CoreResult<()> {
+		let matches = match (target, &self.kind, self.regions.as_slice()) {
+			(super::Target::Window(id), FrameKind::Window { offset_x, offset_y, .. }, [region]) => {
+				owner.is_some_and(|w| {
+					w.id == *id
+						&& region.id == *id
+						&& region.x == f64::from(w.x) + f64::from(*offset_x)
+						&& region.y == f64::from(w.y) + f64::from(*offset_y)
+						&& *offset_x >= 0
+						&& *offset_y >= 0
+						&& region.width > 0.0
+						&& region.height > 0.0
+						&& f64::from(*offset_x) + region.width <= f64::from(w.width)
+						&& f64::from(*offset_y) + region.height <= f64::from(w.height)
+				})
+			},
+			(super::Target::Display(_), FrameKind::Desktop, regions) => {
+				match target.display_selector() {
+					Some(DisplaySelector::Id(id)) => matches!(regions,[only] if only.id == id),
+					Some(DisplaySelector::Active) => regions.len() == 1,
+					Some(DisplaySelector::All) => !regions.is_empty(),
+					None => false,
+				}
+			},
+			(super::Target::Desktop, FrameKind::Desktop, regions) => !regions.is_empty(),
+			_ => false,
+		};
+		if matches {
+			Ok(())
+		} else {
+			Err(DesktopError::invalid_coordinate_frame(
+				"acquired pixels do not match observation target and bounds",
+			))
+		}
+	}
+
+	/// Reject oversize native acquisition *before* allocating its RGBA buffer.
+	/// `native_size` stays unchanged when the full frame is resampled for PNG.
+	pub(super) fn fits_raw_source(&self, limit: u64) -> bool {
+		let (w, h) = self.native_size;
+		w != 0 && h != 0 && u64::from(w) * u64::from(h) <= limit
+	}
+
+	/// Window AX is not clipped to a monitor. Only admit a complete window
+	/// on a captured display; intersection or nearest-display selection leaks
+	/// the off-display part of a spanning window.
+	pub(super) fn contains_ax_window(&self, window: &DesktopWindow) -> bool {
+		let x = f64::from(window.x);
+		let y = f64::from(window.y);
+		!self.source_local_only
+			&& self.kind == FrameKind::Desktop
+			&& window.position_known != Some(false)
+			&& window.width != 0
+			&& window.height != 0
+			&& self.regions.iter().any(|region| {
+				x >= region.x
+					&& y >= region.y
+					&& x + f64::from(window.width) <= region.x + region.width
+					&& y + f64::from(window.height) <= region.y + region.height
+			})
 	}
 
 	pub(crate) fn crop_region(

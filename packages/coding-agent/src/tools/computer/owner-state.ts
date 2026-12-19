@@ -21,11 +21,14 @@ export function registerComputerController(
 	};
 }
 
-/** Revoke task-scoped foreground ownership without resetting frames or the worker. */
-export async function revokeComputerControlForOwner(ownerId: string | undefined): Promise<void> {
+/** Revoke task control; a completed turn may leave its already-presented annotation visible. */
+export async function revokeComputerControlForOwner(
+	ownerId: string | undefined,
+	options?: { preserveCanvas: boolean },
+): Promise<void> {
 	if (!ownerId) return;
 	await Promise.allSettled(
-		Array.from(ownedSupervisors.get(ownerId)?.keys() ?? [], controller => controller.revokeControl?.()),
+		Array.from(ownedSupervisors.get(ownerId)?.keys() ?? [], controller => controller.revokeControl?.(options)),
 	);
 }
 

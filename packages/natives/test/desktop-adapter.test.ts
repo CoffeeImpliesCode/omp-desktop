@@ -28,6 +28,7 @@ class CurrentDesktopSession {
 	controlState() {}
 	bringToCurrentSpace() {}
 	axSelectText() {}
+	axFind() {}
 	holdDisplayUntilReleased() {}
 	releaseDisplayAwake() {}
 	control() {}
@@ -104,11 +105,18 @@ describe("desktop native ABI requirements", () => {
 		expect(() => new Stale({ display: "active" })).toThrow(/holdDisplayUntilReleased, releaseDisplayAwake/);
 	});
 
-	it.each(["drag", "control", "listWorkspaces", "windowState"])("rejects an addon missing %s", method => {
+	it.each(["drag", "control", "listWorkspaces", "windowState", "axFind"])("rejects an addon missing %s", method => {
 		class StaleDesktopSession extends CurrentDesktopSession {}
 		Object.defineProperty(StaleDesktopSession.prototype, method, { value: undefined });
 		const Stale = adaptDesktopSession(StaleDesktopSession);
 		expect(() => new Stale({ display: "active" })).toThrow(`missing ${method}`);
+	});
+
+	it.each(["captureScoped", "canvasBasis"])("refuses a partial scoped-control upgrade (%s)", method => {
+		class PartialScopedSession extends CurrentDesktopSession {}
+		Object.defineProperty(PartialScopedSession.prototype, method, { value: () => {} });
+		const Session = adaptDesktopSession(PartialScopedSession);
+		expect(() => new Session({})).toThrow(/missing featureCapabilities/);
 	});
 
 	it("rejects an addon built before the Escape stop count", () => {
@@ -119,6 +127,31 @@ describe("desktop native ABI requirements", () => {
 		expect<unknown>(adaptDesktopSession(Current)).toBe(Current);
 		const Stale = adaptDesktopSession({ prototype: prototype(false), abiVersion: () => 1 });
 		expect(() => new Stale({ display: "active" })).toThrow(/^Unsupported: .*\(missing escapeStops\)/);
+	});
+
+	it("names the loaded addon file, its release and the rebuild when the addon predates the host", () => {
+		const addon = {
+			path: "/w/packages/natives/native/pi_natives.darwin-arm64.node",
+			version: "18.8.7",
+			packageVersion: "18.12.1",
+			stale: true,
+		};
+		const Session = adaptDesktopSession(abi("drag", "click", "capture"), addon);
+		let message = "";
+		try {
+			new Session({});
+		} catch (error) {
+			message = (error as Error).message;
+		}
+		expect(message).toStartWith(
+			"Unsupported: the desktop native addon is older than this host (missing captureRegion,",
+		);
+		expect(message).toContain(`Loaded ${addon.path} (@oh-my-pi/pi-natives@18.8.7; this host is @18.12.1)`);
+		expect(message).toContain("bun run build:native");
+		expect(message).not.toContain("click,");
+		const Missing = adaptDesktopSession(undefined, { ...addon, version: null });
+		expect(() => new Missing({})).toThrow("(missing DesktopSession). Loaded");
+		expect(() => new Missing({})).toThrow("no release stamp");
 	});
 });
 

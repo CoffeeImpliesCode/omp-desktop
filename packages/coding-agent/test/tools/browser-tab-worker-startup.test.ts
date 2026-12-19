@@ -188,22 +188,20 @@ describe("browser tab worker startup", () => {
 });
 
 describe.skipIf(!CHROMIUM_AVAILABLE)("OMP-owned browser evaluation", () => {
-	it(
-		"keeps stealth bootstraps out of live DOM while patching parser, dynamic, srcdoc, and OOPIF frames",
-		async () => {
-			const name = `stealth-frame-preload-${process.pid}`;
-			const server = Bun.serve({
-				hostname: "0.0.0.0",
-				port: 0,
-				fetch(request) {
-					const { pathname, port } = new URL(request.url);
-					const headers = { "content-type": "text/html" };
-					if (pathname === "/frame") {
-						return new Response("<!doctype html><title>frame</title><p>frame</p>", { headers });
-					}
-					const oopif = `http://localhost:${port}/frame?kind=oopif`;
-					return new Response(
-						`<!doctype html><title>stealth-frame-fixture</title><body>
+	it("keeps stealth bootstraps out of live DOM while patching parser, dynamic, srcdoc, and OOPIF frames", async () => {
+		const name = `stealth-frame-preload-${process.pid}`;
+		const server = Bun.serve({
+			hostname: "0.0.0.0",
+			port: 0,
+			fetch(request) {
+				const { pathname, port } = new URL(request.url);
+				const headers = { "content-type": "text/html" };
+				if (pathname === "/frame") {
+					return new Response("<!doctype html><title>frame</title><p>frame</p>", { headers });
+				}
+				const oopif = `http://localhost:${port}/frame?kind=oopif`;
+				return new Response(
+					`<!doctype html><title>stealth-frame-fixture</title><body>
 							<iframe id="parser" src="/frame?kind=parser"></iframe>
 							<iframe id="srcdoc" srcdoc="<p>srcdoc</p>"></iframe>
 							<iframe id="oopif" src="${oopif}"></iframe>
@@ -219,19 +217,19 @@ describe.skipIf(!CHROMIUM_AVAILABLE)("OMP-owned browser evaluation", () => {
 								});
 							</script>
 						</body>`,
-						{ headers },
-					);
-				},
+					{ headers },
+				);
+			},
+		});
+		const browser = headless();
+		try {
+			await acquireTab(name, browser, {
+				url: `http://127.0.0.1:${server.port}/page`,
+				timeoutMs: 30_000,
 			});
-			const browser = headless();
-			try {
-				await acquireTab(name, browser, {
-					url: `http://127.0.0.1:${server.port}/page`,
-					timeoutMs: 30_000,
-				});
-				const bootstrap = JSON.stringify(buildStealthInjectionScriptForTest());
-				const result = await runInTab(name, {
-					code: `
+			const bootstrap = JSON.stringify(buildStealthInjectionScriptForTest());
+			const result = await runInTab(name, {
+				code: `
 						await page.waitForFunction(() => document.body?.dataset.dynamicReady === "true", { timeout: 10_000 });
 						const frames = await Promise.all(page.frames().map(async frame => ({
 							url: frame.url(),
@@ -256,33 +254,29 @@ describe.skipIf(!CHROMIUM_AVAILABLE)("OMP-owned browser evaluation", () => {
 						}, ${bootstrap});
 						return { frames, helperMutations };
 					`,
-					timeoutMs: 30_000,
-					session,
-				});
-				const value = result.returnValue as {
-					frames: Array<{ url: string; getterSource: string | null }>;
-					helperMutations: { added: number; removed: number };
-				};
-				expect(value.frames).toHaveLength(5);
-				expect(value.frames.map(frame => frame.url)).toContain("about:srcdoc");
-				expect(value.frames.some(frame => frame.url.includes("kind=parser"))).toBe(true);
-				expect(value.frames.some(frame => frame.url.includes("kind=dynamic"))).toBe(true);
-				expect(
-					value.frames.some(
-						frame => frame.url.includes("kind=oopif") && frame.url.startsWith("http://localhost:"),
-					),
-				).toBe(true);
-				expect(value.frames.every(frame => frame.getterSource === "function get status() { [native code] }")).toBe(
-					true,
-				);
-				expect(value.helperMutations).toEqual({ added: 0, removed: 0 });
-			} finally {
-				await releaseTab(name, { kill: true });
-				server.stop(true);
-			}
-		},
-		60_000,
-	);
+				timeoutMs: 30_000,
+				session,
+			});
+			const value = result.returnValue as {
+				frames: Array<{ url: string; getterSource: string | null }>;
+				helperMutations: { added: number; removed: number };
+			};
+			expect(value.frames).toHaveLength(5);
+			expect(value.frames.map(frame => frame.url)).toContain("about:srcdoc");
+			expect(value.frames.some(frame => frame.url.includes("kind=parser"))).toBe(true);
+			expect(value.frames.some(frame => frame.url.includes("kind=dynamic"))).toBe(true);
+			expect(
+				value.frames.some(frame => frame.url.includes("kind=oopif") && frame.url.startsWith("http://localhost:")),
+			).toBe(true);
+			expect(value.frames.every(frame => frame.getterSource === "function get status() { [native code] }")).toBe(
+				true,
+			);
+			expect(value.helperMutations).toEqual({ added: 0, removed: 0 });
+		} finally {
+			await releaseTab(name, { kill: true });
+			server.stop(true);
+		}
+	}, 60_000);
 
 	it("continues detached polling after a real document context replacement", async () => {
 		const page = await headless().browser.newPage();
@@ -457,54 +451,48 @@ describe.skipIf(!CHROMIUM_AVAILABLE)("OMP-owned browser evaluation", () => {
 	// fewer than the three frames that hook assumes. Unhardened, every raw
 	// evaluation dies inside `PuppeteerURL.fromCallSite` with
 	// "undefined is not an object" before the page callback ever runs.
-	it(
-		"keeps raw collection evaluation usable when the callsite stack is one frame deep",
-		async () => {
-			const browser = headless();
-			const page = await browser.browser.newPage();
-			const stackTraceLimit = Error.stackTraceLimit;
-			try {
-				await page.goto(
-					`data:text/html,${encodeURIComponent('<button id="first">First</button><button id="second">Second</button>')}`,
-				);
-				Error.stackTraceLimit = 1;
-				const collected = await page.$$eval("button", elements => elements.map(element => element.textContent));
-				const frameCount = await page.mainFrame().$$eval("button", elements => elements.length);
-				const single = await page.$eval("button", element => element.textContent);
-				const direct = await page.evaluate("document.querySelectorAll('button').length");
-				Error.stackTraceLimit = stackTraceLimit;
-				expect({ collected, frameCount, single, direct }).toEqual({
-					collected: ["First", "Second"],
-					frameCount: 2,
-					single: "First",
-					direct: 2,
-				});
-			} finally {
-				Error.stackTraceLimit = stackTraceLimit;
-				await page.close().catch(() => undefined);
-			}
-		},
-		45_000,
-	);
+	it("keeps raw collection evaluation usable when the callsite stack is one frame deep", async () => {
+		const browser = headless();
+		const page = await browser.browser.newPage();
+		const stackTraceLimit = Error.stackTraceLimit;
+		try {
+			await page.goto(
+				`data:text/html,${encodeURIComponent('<button id="first">First</button><button id="second">Second</button>')}`,
+			);
+			Error.stackTraceLimit = 1;
+			const collected = await page.$$eval("button", elements => elements.map(element => element.textContent));
+			const frameCount = await page.mainFrame().$$eval("button", elements => elements.length);
+			const single = await page.$eval("button", element => element.textContent);
+			const direct = await page.evaluate("document.querySelectorAll('button').length");
+			Error.stackTraceLimit = stackTraceLimit;
+			expect({ collected, frameCount, single, direct }).toEqual({
+				collected: ["First", "Second"],
+				frameCount: 2,
+				single: "First",
+				direct: 2,
+			});
+		} finally {
+			Error.stackTraceLimit = stackTraceLimit;
+			await page.close().catch(() => undefined);
+		}
+	}, 45_000);
 
-	it(
-		"returns computed DOM collections through raw page and frame evaluation",
-		async () => {
-			const browser = headless();
-			const name = `collection-evaluate-${process.pid}`;
-			const session = {
-				cwd: process.cwd(),
-				hasUI: false,
-				settings: Settings.isolated(),
-				getSessionFile: () => null,
-			} as unknown as ToolSession;
-			try {
-				await acquireTab(name, browser, {
-					url: `data:text/html,${encodeURIComponent('<button id="first">First</button><button id="second">Second</button>')}`,
-					timeoutMs: 30_000,
-				});
-				const result = await runInTab(name, {
-					code: `
+	it("returns computed DOM collections through raw page and frame evaluation", async () => {
+		const browser = headless();
+		const name = `collection-evaluate-${process.pid}`;
+		const session = {
+			cwd: process.cwd(),
+			hasUI: false,
+			settings: Settings.isolated(),
+			getSessionFile: () => null,
+		} as unknown as ToolSession;
+		try {
+			await acquireTab(name, browser, {
+				url: `data:text/html,${encodeURIComponent('<button id="first">First</button><button id="second">Second</button>')}`,
+				timeoutMs: 30_000,
+			});
+			const result = await runInTab(name, {
+				code: `
 						const handles = await page.$$("button");
 						const viaHandles = [];
 						for (const handle of handles) {
@@ -524,23 +512,21 @@ describe.skipIf(!CHROMIUM_AVAILABLE)("OMP-owned browser evaluation", () => {
 							direct: await page.evaluate(() => document.querySelectorAll("button").length),
 						};
 					`,
-					timeoutMs: 20_000,
-					session,
-				});
-				expect(result.returnValue).toEqual({
-					viaHandles: ["First", "Second"],
-					pageCollection: ["First", "Second"],
-					frameCollection: ["First", "Second"],
-					collectionWithArg: ["First!", "Second!"],
-					single: "First",
-					direct: 2,
-				});
-			} finally {
-				await releaseTab(name, { kill: true });
-			}
-		},
-		45_000,
-	);
+				timeoutMs: 20_000,
+				session,
+			});
+			expect(result.returnValue).toEqual({
+				viaHandles: ["First", "Second"],
+				pageCollection: ["First", "Second"],
+				frameCollection: ["First", "Second"],
+				collectionWithArg: ["First!", "Second!"],
+				single: "First",
+				direct: 2,
+			});
+		} finally {
+			await releaseTab(name, { kill: true });
+		}
+	}, 45_000);
 
 	it.each<[string, string, unknown]>([
 		[
@@ -878,18 +864,23 @@ describe.skipIf(!CHROMIUM_AVAILABLE)("OMP-owned browser input", () => {
 			const hovered = (selector: string, probe: string): Promise<unknown> =>
 				attempt(`await tab.hover("${selector}"); return ${probe};`);
 
-			// A hidden match waits for a box, then says why it never got one, through a handle too.
-			expect(await attempt(`await tab.hover(".menu"); return "hovered";`, 3_000)).toContain(
-				"never became clickable (last check: display:none; selector matches 2 element(s))",
-			);
-			const viaHandle = await attempt(
-				`await (await tab.waitForSelector(".menu")).hover(); return "hovered";`,
+			// These independent targets cannot be hovered, so wait for their diagnostics concurrently.
+			const [viaSelector, viaHandle, offCanvas] = (await run(
+				name,
+				`const message = action => action().then(() => "hovered", error => error instanceof Error ? error.message : String(error));
+				return await Promise.all([
+					message(() => tab.hover(".menu")),
+					message(async () => (await tab.waitForSelector(".menu")).hover()),
+					message(() => tab.hover("#drawer")),
+				]);`,
 				3_000,
+			)) as string[];
+			expect(viaSelector).toContain(
+				"never became clickable (last check: display:none; selector matches 2 element(s))",
 			);
 			expect(viaHandle).toContain("handle.hover() timed out");
 			expect(viaHandle).toContain("never became clickable (last check: display:none)");
-			// So does a copy parked off-canvas, where no scroll can bring it into view.
-			expect(await attempt(`await tab.hover("#drawer"); return "hovered";`, 3_000)).toContain(
+			expect(offCanvas).toContain(
 				"never became clickable (last check: off-viewport; selector matches 1 element(s))",
 			);
 			// What hovering may reveal is hovered at once; a target that keeps moving is not held back until it stops.
@@ -1156,93 +1147,89 @@ describe.skipIf(!CHROMIUM_AVAILABLE)("browser tabs whose renderer crashed", () =
 		});
 	});
 
-	it(
-		"reattaches to a page Puppeteer has not listed yet because its URL is still empty",
-		async () => {
-			const loadGate = Promise.withResolvers<void>();
-			const server = Bun.serve({
-				port: 0,
-				fetch: async () => {
-					await loadGate.promise;
-					return new Response("<title>late-commit</title>", { headers: { "content-type": "text/html" } });
-				},
+	it("reattaches to a page Puppeteer has not listed yet because its URL is still empty", async () => {
+		const loadGate = Promise.withResolvers<void>();
+		const server = Bun.serve({
+			port: 0,
+			fetch: async () => {
+				await loadGate.promise;
+				return new Response("<title>late-commit</title>", { headers: { "content-type": "text/html" } });
+			},
+		});
+		const browser = headless();
+		const name = `crashed-unlisted-${process.pid}`;
+		const url = `data:text/html,<title>${name}</title>`;
+		const popupContext = await browser.browser.createBrowserContext();
+		try {
+			await acquireTab(name, browser, { url, timeoutMs: 30_000 });
+			const tab = getTab(name);
+			if (tab?.backend !== "worker") throw new Error("Expected a worker tab");
+			await crashRenderer(url, browser);
+			// Create the uncommitted page after the crash, in its own context: it must remain a live target,
+			// not share the renderer whose crash this fixture uses to request the recycle.
+			const opener = await popupContext.newPage();
+			// A crashed page revived by the reattach reports an empty URL for a moment, and Puppeteer lists no
+			// page until its URL is set. A popup whose first load has not committed stays in that state on demand,
+			// so the reattach here is pointed at one.
+			const watcher = await browser.browser.target().createCDPSession();
+			await watcher.send("Target.setDiscoverTargets", { discover: true });
+			const popupCreated = Promise.withResolvers<string>();
+			watcher.on("Target.targetCreated", event => {
+				if (event.targetInfo.type === "page" && event.targetInfo.url === "")
+					popupCreated.resolve(event.targetInfo.targetId);
 			});
-			const browser = headless();
-			const name = `crashed-unlisted-${process.pid}`;
-			const url = `data:text/html,<title>${name}</title>`;
-			const popupContext = await browser.browser.createBrowserContext();
-			try {
-				await acquireTab(name, browser, { url, timeoutMs: 30_000 });
-				const tab = getTab(name);
-				if (tab?.backend !== "worker") throw new Error("Expected a worker tab");
-				await crashRenderer(url, browser);
-				// Create the uncommitted page after the crash, in its own context: it must remain a live target,
-				// not share the renderer whose crash this fixture uses to request the recycle.
-				const opener = await popupContext.newPage();
-				// A crashed page revived by the reattach reports an empty URL for a moment, and Puppeteer lists no
-				// page until its URL is set. A popup whose first load has not committed stays in that state on demand,
-				// so the reattach here is pointed at one.
-				const watcher = await browser.browser.target().createCDPSession();
-				await watcher.send("Target.setDiscoverTargets", { discover: true });
-				const popupCreated = Promise.withResolvers<string>();
-				watcher.on("Target.targetCreated", event => {
-					if (event.targetInfo.type === "page" && event.targetInfo.url === "")
-						popupCreated.resolve(event.targetInfo.targetId);
-				});
-				await opener.evaluate(
-					popupUrl => void window.open(popupUrl, "_blank", "noopener"),
-					`http://127.0.0.1:${server.port}/popup`,
-				);
-				const popupId = await popupCreated.promise;
-				const { targetInfo } = await watcher.send("Target.getTargetInfo", { targetId: popupId });
-				expect(targetInfo).toMatchObject({ type: "page", url: "" });
-				// The replacement below stands in for the crashed target's empty-URL revival; the old fixture target
-				// is no longer owned once its id is replaced, so remove it before handing ownership to the popup.
-				await watcher.send("Target.closeTarget", { targetId: tab.targetId });
-				await watcher.detach();
-				tab.targetId = popupId;
-				// Commit the popup's load only after the new worker has looked the target up. The worker lists
-				// Puppeteer's targets in the same turn it reports `setup`, so that report releases the load.
-				const RealWorker = globalThis.Worker;
-				globalThis.Worker = class SetupReportingWorker extends RealWorker {
-					constructor(...args: ConstructorParameters<typeof Worker>) {
-						super(...args);
-						this.addEventListener("message", event => {
-							if ((event.data as WorkerOutbound).type === "setup") loadGate.resolve();
-						});
-					}
-				};
-				const crashedWorker = tab.worker;
-				let failure: unknown;
-				try {
-					failure = await runInTab(name, {
-						code: "await page.evaluate(() => { globalThis.replayed = true; });",
-						timeoutMs: 10_000,
-						session,
-					}).catch((error: unknown) => error);
-				} finally {
-					globalThis.Worker = RealWorker;
+			await opener.evaluate(
+				popupUrl => void window.open(popupUrl, "_blank", "noopener"),
+				`http://127.0.0.1:${server.port}/popup`,
+			);
+			const popupId = await popupCreated.promise;
+			const { targetInfo } = await watcher.send("Target.getTargetInfo", { targetId: popupId });
+			expect(targetInfo).toMatchObject({ type: "page", url: "" });
+			// The replacement below stands in for the crashed target's empty-URL revival; the old fixture target
+			// is no longer owned once its id is replaced, so remove it before handing ownership to the popup.
+			await watcher.send("Target.closeTarget", { targetId: tab.targetId });
+			await watcher.detach();
+			tab.targetId = popupId;
+			// Commit the popup's load only after the new worker has looked the target up. The worker lists
+			// Puppeteer's targets in the same turn it reports `setup`, so that report releases the load.
+			const RealWorker = globalThis.Worker;
+			globalThis.Worker = class SetupReportingWorker extends RealWorker {
+				constructor(...args: ConstructorParameters<typeof Worker>) {
+					super(...args);
+					this.addEventListener("message", event => {
+						if ((event.data as WorkerOutbound).type === "setup") loadGate.resolve();
+					});
 				}
-				expect(String(failure)).toContain(RELOADED);
-				// The worker that looked the page up adopted it; an inline fallback would retry after the load committed.
-				expect(getTab(name)).toBe(tab);
-				expect(tab).toMatchObject({ state: "alive", targetId: popupId, worker: { mode: "worker" } });
-				expect(tab.worker).not.toBe(crashedWorker);
-				const next = await runInTab(name, {
-					code: "return { title: await page.title(), replayed: await page.evaluate(() => globalThis.replayed ?? false) };",
+			};
+			const crashedWorker = tab.worker;
+			let failure: unknown;
+			try {
+				failure = await runInTab(name, {
+					code: "await page.evaluate(() => { globalThis.replayed = true; });",
 					timeoutMs: 10_000,
 					session,
-				});
-				expect(next.returnValue).toEqual({ title: "late-commit", replayed: false });
+				}).catch((error: unknown) => error);
 			} finally {
-				loadGate.resolve();
-				await releaseTab(name, { kill: true });
-				await popupContext.close();
-				server.stop(true);
+				globalThis.Worker = RealWorker;
 			}
-		},
-		45_000,
-	);
+			expect(String(failure)).toContain(RELOADED);
+			// The worker that looked the page up adopted it; an inline fallback would retry after the load committed.
+			expect(getTab(name)).toBe(tab);
+			expect(tab).toMatchObject({ state: "alive", targetId: popupId, worker: { mode: "worker" } });
+			expect(tab.worker).not.toBe(crashedWorker);
+			const next = await runInTab(name, {
+				code: "return { title: await page.title(), replayed: await page.evaluate(() => globalThis.replayed ?? false) };",
+				timeoutMs: 10_000,
+				session,
+			});
+			expect(next.returnValue).toEqual({ title: "late-commit", replayed: false });
+		} finally {
+			loadGate.resolve();
+			await releaseTab(name, { kill: true });
+			await popupContext.close();
+			server.stop(true);
+		}
+	}, 45_000);
 });
 
 describe.skipIf(!CHROMIUM_AVAILABLE)("closing an OMP-owned page", () => {
