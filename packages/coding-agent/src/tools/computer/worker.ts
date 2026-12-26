@@ -133,7 +133,9 @@ type NativeFeatureSurface = Pick<
 >;
 
 export interface NativeDesktopSession
-	extends NativeFeatureSurface, Partial<Pick<DesktopSession, "canvasBasis" | "menuTree">> {
+	extends
+		NativeFeatureSurface,
+		Partial<Pick<DesktopSession, "canvasBasis" | "menuTree" | "setAgentCursorAppearance">> {
 	readonly capabilities: DesktopCapabilities;
 	/** Lock and display-sleep state, read without waiting behind queued native work. */
 	readonly screenState: DesktopScreenState;
@@ -2855,7 +2857,7 @@ interface CellObservation {
 export class ComputerWorkerCore {
 	readonly #transport: ComputerWorkerTransport;
 	readonly #createSession?: NativeDesktopSessionFactory;
-	readonly #unsubscribe: () => void;
+	readonly #unsubscribe: () => void = () => {};
 	#session?: NativeDesktopSession;
 	/** What the model saw of each window and what input touched since; lives and dies with `#session`. */
 	#observer?: InputObserver;
@@ -2891,7 +2893,11 @@ export class ComputerWorkerCore {
 	constructor(transport: ComputerWorkerTransport, createSession?: NativeDesktopSessionFactory) {
 		this.#transport = transport;
 		this.#createSession = createSession;
-		this.#unsubscribe = transport.onMessage(message => this.handle(message));
+		// The CLI host's inbox replays buffered messages synchronously inside `onMessage`, so a replayed close can stop
+		// the core before `onMessage` returns.
+		const unsubscribe = transport.onMessage(message => this.handle(message));
+		if (this.#closed) unsubscribe();
+		else this.#unsubscribe = unsubscribe;
 		this.#transport.send({ type: "ready" });
 	}
 
@@ -2989,6 +2995,7 @@ export class ComputerWorkerCore {
 				});
 				this.#guarded = this.#guard(session);
 				this.#session = session;
+				this.#transport.send({ type: "session-opened", agentCursor: snapshot.agentCursor });
 				return session;
 			} catch (error) {
 				throw nativeError(error);
@@ -3074,6 +3081,8 @@ export class ComputerWorkerCore {
 			// An Escape after the host's check still ends the run before the script starts.
 			this.#checkEscape();
 			session.setRunDeadline(deadline - performance.now());
+			const { cursorAppearance } = message.session;
+			if (cursorAppearance) session.setAgentCursorAppearance?.(cursorAppearance.dark, cursorAppearance.palette);
 			const { displayTurn } = active;
 			if (displayTurn !== undefined && displayTurn > this.#releasedTurn) session.holdDisplayUntilReleased();
 			// Revoke a grant acquired before the user chose background-only input.

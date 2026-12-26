@@ -23,11 +23,13 @@ import {
 } from "./computer/protocol";
 import { type ComputerController, ComputerSupervisor } from "./computer/supervisor";
 import { computerTurnInFlight, registerComputerController } from "./computer/owner-state";
+import { cursorAppearance, cursorSlot } from "./cursor-appearance";
 import type { ToolSession } from "./index";
 import { renderFunctionRun, renderStatusCallChain } from "./run-code";
 import { ToolAbortError, ToolError, throwIfAborted } from "./tool-errors";
 import { clampTimeout } from "./tool-timeouts";
 import {
+	cfgAgentCursorStyle,
 	cfgComputerAgentCursor,
 	cfgComputerTakeover,
 	cfgComputerDisplay,
@@ -221,7 +223,7 @@ export function createComputerPrelude(
 		if (closed || !controller.settle) return undefined;
 		try {
 			const report = await controller.settle(
-				buildComputerSnapshot(session, true, cellIdFor(cell)),
+				buildComputerSnapshot(session, controller, true, cellIdFor(cell)),
 				output,
 				cell.signal,
 			);
@@ -449,7 +451,7 @@ async function invokeComputer(
 			// A disposed session has no controller left to ask; the closed state is the whole answer.
 			const capabilities = lifetime.isClosed()
 				? undefined
-				: await controller.capabilities(buildComputerSnapshot(session, true), context.signal);
+				: await controller.capabilities(buildComputerSnapshot(session, controller, true), context.signal);
 			throwIfAborted(context.signal);
 			return { content: [], details: capabilities };
 		}
@@ -480,6 +482,7 @@ function computerCaller(
 		const direct = Array.isArray(request);
 		const snapshot = buildComputerSnapshot(
 			session,
+			controller,
 			!direct || isReadOnlyComputerCall(request),
 			cellIdFor(context.cell),
 		);
@@ -518,17 +521,29 @@ function resolveComputerRunCode(params: ComputerRunParams | ComputerCallParams):
 }
 
 /** Freezes the current session settings into the snapshot every worker command carries. */
-function buildComputerSnapshot(session: ToolSession, readOnly: boolean, cellId?: string): ComputerSessionSnapshot {
+function buildComputerSnapshot(
+	session: ToolSession,
+	controller: ComputerController,
+	readOnly: boolean,
+	cellId?: string,
+): ComputerSessionSnapshot {
 	const coordinateSafe = usesCoordinateSafeImageSizing(session.getActiveModel?.());
 	const cap = (configured: number, safe: number) => (coordinateSafe ? Math.min(configured, safe) : configured);
+	const agentId = session.getAgentId?.() ?? undefined;
+	const agentCursor = controller.activeAgentCursor ?? cfgComputerAgentCursor.get(session.settings);
 	return {
 		cwd: session.cwd,
 		sessionId: session.getEvalSessionId?.() ?? session.getSessionId?.() ?? "computer",
-		agentId: session.getAgentId?.() ?? undefined,
+		agentId,
 		captureMaxWidth: cap(cfgComputerMaxWidth.get(session.settings), COORDINATE_SAFE_MAX_CAPTURE_WIDTH),
 		captureMaxHeight: cap(cfgComputerMaxHeight.get(session.settings), COORDINATE_SAFE_MAX_CAPTURE_HEIGHT),
 		display: cfgComputerDisplay.get(session.settings),
-		agentCursor: cfgComputerAgentCursor.get(session.settings),
+		agentCursor,
+		// Resolving an agent's palette assigns its slot. Inspections don't need one.
+		cursorAppearance:
+			agentCursor && !readOnly
+				? cursorAppearance(cursorSlot(agentId), cfgAgentCursorStyle.get(session.settings) === "umbra")
+				: undefined,
 		readOnly,
 		cellId,
 		takeover: cfgComputerTakeover.get(session.settings),
@@ -547,7 +562,7 @@ async function runComputer(
 	const code = resolveComputerRunCode(params);
 	const readOnly = params.action === "call" ? isReadOnlyComputerCall(params.chain) : params.read_only === true;
 	const timeoutSeconds = clampTimeout("computer", params.timeout, cfgToolsMaxTimeout.get(session.settings));
-	const snapshot = buildComputerSnapshot(session, readOnly, cellIdFor(context.cell));
+	const snapshot = buildComputerSnapshot(session, controller, readOnly, cellIdFor(context.cell));
 	const run = await controller.run(code, timeoutSeconds * 1000, snapshot, signal, context.context);
 	throwIfAborted(signal);
 

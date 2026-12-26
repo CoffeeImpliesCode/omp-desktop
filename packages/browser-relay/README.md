@@ -18,7 +18,7 @@ That's it: nothing needs starting. The relay is up whenever Chrome runs with the
 
 Without `target`, omp creates an owned background tab and leaves your foreground tab in place. `target` borrows a specific existing tab by target ID or URL/title substring. Closing an owned tab removes it. Closing a borrowed handle only releases it. Screenshots capture either kind in place, even when hidden, without selecting the tab or raising Chrome.
 
-Tabs omp actively drives are gathered into a per-window **omp** tab group. It releases them when it lets go of the tab and dissolves the group on disconnect. It leaves other tabs, pinned tabs, tabs in your own groups, and tabs you drag out alone.
+Tabs omp actively drives are gathered into a per-window **omp** tab group. It releases them when it lets go of the tab and dissolves the group on disconnect. It leaves other tabs, pinned tabs, popup windows, tabs in your own groups, and tabs you drag out alone.
 
 ### Updates
 

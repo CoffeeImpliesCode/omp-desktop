@@ -1,5 +1,6 @@
 import { afterAll, afterEach, describe, expect, it, spyOn, vi } from "bun:test";
 import type { AgentToolContext, AgentToolResult } from "@oh-my-pi/pi-agent-core";
+import { EventEmitter } from "node:events";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
@@ -59,7 +60,11 @@ import {
 } from "@oh-my-pi/pi-coding-agent/tools/computer/supervisor";
 import { ComputerWorkerCore, type NativeDesktopSession } from "@oh-my-pi/pi-coding-agent/tools/computer/worker";
 import { EvalTool } from "@oh-my-pi/pi-coding-agent/tools/eval";
-import { cfgComputerEnabled } from "@oh-my-pi/pi-coding-agent/tools/settings";
+import {
+	cfgAgentCursorStyle,
+	cfgComputerAgentCursor,
+	cfgComputerEnabled,
+} from "@oh-my-pi/pi-coding-agent/tools/settings";
 import { DEFAULT_MAX_BYTES } from "@oh-my-pi/pi-coding-agent/tools/streaming-output";
 import * as clipboard from "@oh-my-pi/pi-coding-agent/utils/clipboard";
 import * as imageResize from "@oh-my-pi/pi-coding-agent/utils/image-resize";
@@ -89,6 +94,7 @@ import type {
 	HoldOptions as NativeHoldOptions,
 	PointerOptions,
 } from "@oh-my-pi/pi-natives";
+import { consumeWorkerInbox, installWorkerInbox } from "@oh-my-pi/pi-utils/worker-host";
 
 type Outbound<K extends ComputerWorkerOutbound["type"]> = Extract<ComputerWorkerOutbound, { type: K }>;
 type RunResult = Outbound<"result">;
@@ -1506,6 +1512,43 @@ describe("computer prelude", () => {
 			typeof display.moveWorkspaceToDisplay,
 		])`),
 		).toEqual(["function", "function", "undefined", "undefined", "undefined", "undefined"]);
+	});
+
+	it("updates the open cursor through visibility changes and forwards Main's palette reset", async () => {
+		let agent: string | null = "CursorScout";
+		const session = { ...toolSession(), getAgentId: () => agent };
+		const setAgentCursorAppearance = vi.fn();
+		const host = supervisor(() => liveWorker(Object.assign(new FakeNativeSession(), { setAgentCursorAppearance })), {
+			session,
+		});
+		const tool = createComputerPrelude(session, () => host);
+		const call = (params: Record<string, unknown>) => tool.invoke(params, { session, toolCallId: "cursor" });
+		const run = { action: "run", code: "1" };
+		await call(run);
+		cfgAgentCursorStyle.override(session.settings, "umbra");
+		await call({ ...run, read_only: true });
+		await call({ action: "capabilities" });
+		await call(run);
+		agent = null;
+		await call(run);
+		// Hiding the next session's cursor must not freeze the current one.
+		cfgComputerAgentCursor.override(session.settings, false);
+		cfgAgentCursorStyle.override(session.settings, "raster");
+		await call(run);
+		expect(setAgentCursorAppearance).toHaveBeenCalledTimes(4);
+		await call({ action: "close" });
+		await call({ action: "capabilities" });
+		cfgComputerAgentCursor.override(session.settings, true);
+		await call(run);
+		const palette = setAgentCursorAppearance.mock.calls[0]?.[1];
+		expect(palette).toBeGreaterThan(0);
+		// Main's turn names Pass, palette 0, rather than leaving the subagent's colors in place.
+		expect(setAgentCursorAppearance.mock.calls).toEqual([
+			[false, palette],
+			[true, palette],
+			[true, 0],
+			[false, 0],
+		]);
 	});
 
 	it("keeps partial failure evidence through JavaScript and Python Eval", async () => {
@@ -3975,6 +4018,73 @@ describe("computer worker round trips", () => {
 		expect(result.error.message).toContain('multiple windows match {"app":"Code"}');
 		expect(result.error.message).toContain('42 Code "Editor"');
 		expect(result.error.message).toContain('7 Code "Notes"');
+	});
+
+	// The CLI host buffers the supervisor's messages until the computer worker module binds its handler, then replays
+	// them inside `onMessage`. If a close queued there broke the core, the worker would die of an unhandled rejection
+	// and the supervisor would wait out its close timeout for a `closed` that never comes.
+	it("answers a close replayed before the constructor returns, and a run queued behind it as closed", async () => {
+		const port = new EventEmitter();
+		const inbox = installWorkerInbox(port);
+		// The core binds this inbox through its transport; leave none pending for a later worker in this process.
+		consumeWorkerInbox();
+		port.emit("message", { type: "close" } satisfies ComputerWorkerInbound);
+		port.emit("message", {
+			type: "run",
+			id: "after-close",
+			code: "1",
+			timeoutMs: 1_000,
+			session: snapshot(),
+			escape: escapeScope(),
+		} satisfies ComputerWorkerInbound);
+
+		const outbound: ComputerWorkerOutbound[] = [];
+		const events: string[] = [];
+		const fatal: unknown[] = [];
+		const settled = Promise.withResolvers<void>();
+		const onFatal = (reason: unknown): void => {
+			fatal.push(reason);
+			settled.resolve();
+		};
+		process.on("unhandledRejection", onFatal);
+		process.on("uncaughtException", onFatal);
+		try {
+			new ComputerWorkerCore(
+				{
+					send(message) {
+						outbound.push(message);
+						events.push(message.type);
+					},
+					onMessage(handler) {
+						const unbind = inbox.bind(data => handler(data as ComputerWorkerInbound));
+						return () => {
+							events.push("unsubscribe");
+							unbind();
+						};
+					},
+					close() {
+						events.push("close");
+						settled.resolve();
+					},
+				},
+				() => new FakeNativeSession(),
+			);
+			await settled.promise;
+			// Let the runtime report unhandled rejections from the replay and its close continuation.
+			await scheduler.yield();
+			await scheduler.yield();
+		} finally {
+			process.off("unhandledRejection", onFatal);
+			process.off("uncaughtException", onFatal);
+		}
+
+		expect(fatal.map(String)).toEqual([]);
+		// The supervisor terminates the worker once `closed` arrives, so it must go out before the transport closes.
+		expect(events.filter(event => event === "closed" || event === "close")).toEqual(["closed", "close"]);
+		expect(events.filter(event => event === "unsubscribe")).toEqual(["unsubscribe"]);
+		expect(outbound.filter(message => message.type === "result")).toMatchObject([
+			{ id: "after-close", ok: false, error: { message: "Computer worker is closed" } },
+		]);
 	});
 });
 

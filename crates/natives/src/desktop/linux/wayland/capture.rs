@@ -287,6 +287,23 @@ fn rgba_from_rows(format: &VideoFormat, rows: &[u8], stride: usize) -> Result<Rg
 		.ok_or_else(|| "failed to construct PipeWire RGBA frame".to_string())
 }
 
+/// Copy a dequeued frame as RGBA, waiting for its producer until `deadline`.
+fn rgba_from_plane(
+	plane: &pipewire::Plane<'_>,
+	format: VideoFormat,
+	deadline: Instant,
+) -> Result<RgbaImage, String> {
+	plane
+		.with_memory(format, deadline, |chunk, bytes| rgba_from_buffer(&format, chunk, bytes))
+		.ok_or_else(|| {
+			if Instant::now() >= deadline {
+				"PipeWire frame timed out".to_string()
+			} else {
+				"PipeWire frame buffer is not memory-mapped readable".to_string()
+			}
+		})?
+}
+
 /// Validate the negotiated size and aggregate budget before touching pixels.
 /// Metadata never calls `read_pixels`, including on unmapped buffers.
 fn acquire_frame(
@@ -338,6 +355,7 @@ struct Listener {
 	pixels:          bool,
 	format:          Option<VideoFormat>,
 	frame:           Option<Result<CapturedFrame, String>>,
+	deadline:        Instant,
 	pending:         Rc<Cell<usize>>,
 	retained_pixels: Rc<Cell<u64>>,
 }
@@ -376,14 +394,14 @@ unsafe extern "C" fn on_state_changed(
 }
 
 unsafe extern "C" fn on_param_changed(data: *mut c_void, id: u32, param: *const SpaPod) {
-	if id != pipewire::SPA_PARAM_FORMAT || param.is_null() {
+	if id != pipewire::SPA_PARAM_FORMAT {
 		return;
 	}
 	// SAFETY: `data` is the stream's live listener; nothing else borrows it
 	// while the loop dispatches callbacks.
 	let listener = unsafe { &mut *data.cast::<Listener>() };
-	// SAFETY: PipeWire passes a valid POD for the duration of the call.
-	listener.format = pipewire::parse_video_format(unsafe { pipewire::pod_bytes(param) });
+	// SAFETY: a non-null format POD is valid for the duration of this callback.
+	listener.format = unsafe { pipewire::negotiated_format(param) };
 }
 
 unsafe extern "C" fn on_process(data: *mut c_void) {
@@ -399,17 +417,13 @@ unsafe extern "C" fn on_process(data: *mut c_void) {
 		return;
 	}
 	let received = listener.pixels.then(Instant::now);
-	let format = listener
-		.format
-		.unwrap_or(VideoFormat { format: 0, width: 0, height: 0 });
+	let format = listener.format.unwrap_or_default();
 	let frame = acquire_frame(&format, listener.pixels, &listener.retained_pixels, || {
 		// SAFETY: `buffer` stays dequeued until it is queued back below. This
 		// closure is never called for metadata, so it does not map/read pixels.
 		let plane = unsafe { pipewire::first_plane(buffer) }
 			.ok_or_else(|| "PipeWire frame has no data".to_string())?;
-		plane
-			.with_memory(|bytes| rgba_from_buffer(&format, plane.chunk, bytes))
-			.unwrap_or_else(|| Err("PipeWire frame buffer is not memory-mapped readable".to_string()))
+		rgba_from_plane(&plane, format, listener.deadline)
 	});
 	listener.finish(frame.map(|mut frame| {
 		frame.received = received;
@@ -516,7 +530,7 @@ impl<L: StreamListener> Connection<L> {
 		&mut self,
 		node: u32,
 		flags: u32,
-		format: &[u32],
+		formats: &[Vec<u32>; 2],
 		listener: impl FnOnce(*mut pipewire::Stream) -> L,
 	) -> Result<(), String> {
 		let pw = self.pw;
@@ -542,10 +556,10 @@ impl<L: StreamListener> Connection<L> {
 			hook: Box::new(SpaHook::new()),
 			listener: Box::new(listener(stream)),
 		};
-		let mut params = [format.as_ptr().cast::<SpaPod>()];
+		let mut params = formats.each_ref().map(|pod| pod.as_ptr().cast::<SpaPod>());
 		// SAFETY: the hook and listener stay allocated until after the stream
 		// is destroyed; the static event table reads `data` as `L`. Connect
-		// copies the format POD before it returns.
+		// copies the format PODs before it returns.
 		let connected = unsafe {
 			(pw.pw_stream_add_listener)(
 				stream,
@@ -583,8 +597,9 @@ fn grab_pipewire_frames(
 	pixels: bool,
 ) -> Result<Vec<CapturedFrame>, String> {
 	control::check().map_err(|error| error.to_string())?;
+	let deadline = Instant::now() + CAPTURE_TIMEOUT;
 	let mut connection = Connection::open(pw, remote, nodes.len())?;
-	let format = pipewire::enum_format(formats.offered());
+	let offers = pipewire::enum_formats(formats.offered());
 	let pending = Rc::new(Cell::new(nodes.len()));
 	let retained_pixels = Rc::new(Cell::new(0));
 	let flags = pipewire::PW_STREAM_FLAG_AUTOCONNECT
@@ -594,18 +609,18 @@ fn grab_pipewire_frames(
 			0
 		};
 	for &node in nodes {
-		connection.attach(node, flags, &format, |stream| Listener {
+		connection.attach(node, flags, &offers, |stream| Listener {
 			pw,
 			stream,
 			node,
 			pixels,
 			format: None,
 			frame: None,
+			deadline,
 			pending: Rc::clone(&pending),
 			retained_pixels: Rc::clone(&retained_pixels),
 		})?;
 	}
-	let deadline = Instant::now() + CAPTURE_TIMEOUT;
 	loop {
 		control::check().map_err(|error| error.to_string())?;
 		if pending.get() == 0 {
@@ -780,11 +795,16 @@ mod tests {
 	use super::*;
 
 	fn negotiated(format: PixelFormat, width: u32, height: u32) -> VideoFormat {
-		VideoFormat { format: format as u32, width, height }
+		VideoFormat { format: format as u32, width, height, linear_dma_buf: false }
 	}
 
 	// `SPA_VIDEO_FORMAT_NV12`: planar data is not a packed RGB layout.
-	const NV12: VideoFormat = VideoFormat { format: 23, width: 2, height: 2 };
+	const NV12: VideoFormat = VideoFormat {
+		format:         23,
+		width:          2,
+		height:         2,
+		linear_dma_buf: false,
+	};
 	#[test]
 	fn metadata_never_reads_pixels_and_uses_the_same_limits() {
 		let retained = Cell::new(0);
